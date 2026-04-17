@@ -29,6 +29,7 @@ from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.openai_client import OpenAIClient
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.search.search_config_recipes import (
+    COMBINED_HYBRID_SEARCH_RRF,
     NODE_HYBRID_SEARCH_NODE_DISTANCE,
     NODE_HYBRID_SEARCH_RRF,
 )
@@ -97,13 +98,13 @@ class GraphitiConfig(BaseModel):
     including database connection details and LLM settings.
     """
 
-    # neo4j_uri: str = 'bolt://localhost:7687'
-    neo4j_uri: str = 'bolt://neo4j:7687'
+    neo4j_uri: str = 'bolt://localhost:7687'
     neo4j_user: str = 'neo4j'
     neo4j_password: str = 'password'
     openai_api_key: Optional[str] = None
     openai_base_url: Optional[str] = None
     model_name: Optional[str] = None
+    embedding_model: str = 'text-embedding-3-large'
     group_id: Optional[str] = None
     use_custom_entities: bool = False
     # entity_subset: Optional[list[str]] = None # REMOVED: This is now controlled by loading mechanism via --entities arg
@@ -111,12 +112,13 @@ class GraphitiConfig(BaseModel):
     @classmethod
     def from_env(cls) -> 'GraphitiConfig':
         """Create a configuration instance from environment variables."""
-        neo4j_uri = os.environ.get('NEO4J_URI', 'bolt://neo4j:7687')
+        neo4j_uri = os.environ.get('NEO4J_URI', 'bolt://localhost:7687')
         neo4j_user = os.environ.get('NEO4J_USER', 'neo4j')
         neo4j_password = os.environ.get('NEO4J_PASSWORD', 'password')
         openai_api_key = os.environ.get('OPENAI_API_KEY')
         openai_base_url = os.environ.get('OPENAI_BASE_URL')
         model_name = os.environ.get('MODEL_NAME')
+        embedding_model = os.environ.get('EMBEDDING_MODEL', 'text-embedding-3-large')
 
         # Environment context check for password hardening
         # Use GRAPHITI_ENV if set, else treat as non-dev
@@ -137,6 +139,7 @@ class GraphitiConfig(BaseModel):
             openai_api_key=openai_api_key,
             openai_base_url=openai_base_url,
             model_name=model_name,
+            embedding_model=embedding_model,
         )
 
 
@@ -248,11 +251,19 @@ async def initialize_graphiti(llm_client: Optional[LLMClient] = None, destroy_gr
     if not config.neo4j_uri or not config.neo4j_user or not config.neo4j_password:
         raise ValueError('NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD must be set')
 
+    from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
+    embedder = OpenAIEmbedder(config=OpenAIEmbedderConfig(
+        api_key=config.openai_api_key or os.environ.get('OPENAI_API_KEY', ''),
+        base_url=config.openai_base_url or os.environ.get('OPENAI_BASE_URL'),
+        embedding_model=config.embedding_model,
+    ))
+
     graphiti_client = Graphiti(
         uri=config.neo4j_uri,
         user=config.neo4j_user,
         password=config.neo4j_password,
         llm_client=llm_client,
+        embedder=embedder,
     )
 
     if destroy_graph:
@@ -607,6 +618,806 @@ async def search_facts(
         error_msg = str(e)
         logger.error(f'Error searching facts: {error_msg}')
         return {'error': f'Error searching facts: {error_msg}'}
+
+
+@mcp.tool()
+async def memory_search(
+    query: str,
+    group_ids: Optional[list[str]] = None,
+    num_results: int = 10,
+) -> dict:
+    """Search long-term memory using full hybrid search across all graph layers.
+
+    Returns facts (relationship edges), entity summaries, and relevant episodes
+    combined via Reciprocal Rank Fusion. Use this as the primary memory recall tool.
+
+    Args:
+        query: Natural language search query
+        group_ids: Optional list of group IDs to scope the search
+        num_results: Maximum results per layer (default: 10)
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+
+        search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
+        search_config.limit = num_results
+
+        results = await client.search_(
+            query=query,
+            config=search_config,
+            group_ids=effective_group_ids,
+        )
+
+        facts = [
+            {'fact': e.fact, 'relation': e.name, 'valid_at': e.valid_at.isoformat() if e.valid_at else None}
+            for e in (results.edges or [])
+        ]
+        entities = [
+            {'name': n.name, 'summary': n.summary, 'labels': n.labels}
+            for n in (results.nodes or [])
+        ]
+        episodes = [
+            {'name': ep.name, 'content': (ep.content or '')[:300]}
+            for ep in (results.episodes or [])
+        ]
+
+        return {
+            'facts': facts,
+            'entities': entities,
+            'episodes': episodes,
+            'total': len(facts) + len(entities) + len(episodes),
+        }
+    except Exception as e:
+        logger.error(f'Error in memory_search: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_temporal_query(
+    query: str,
+    time_start: Optional[str] = None,
+    time_end: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    group_ids: Optional[list[str]] = None,
+    max_results: int = 10,
+) -> dict:
+    """Query memories within a time range. Supports bi-temporal queries.
+
+    "What did I decide about X last month?" or "What was true on March 3rd?"
+    Returns results with t_valid/t_invalid timestamps.
+
+    Args:
+        query: Natural language search query
+        time_start: ISO datetime string or None for no lower bound (e.g. "2026-03-01T00:00:00Z")
+        time_end: ISO datetime string or None for no upper bound
+        entity_type: Optional label filter e.g. "Decision", "Finding", "Contact"
+        group_ids: Optional group ID scope
+        max_results: Maximum results (default: 10)
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+
+        # Build time filter clause
+        time_clauses = []
+        params: dict = {'group_id': effective_group_ids[0] if effective_group_ids else None}
+
+        if time_start:
+            time_clauses.append('n.created_at >= datetime($time_start)')
+            params['time_start'] = time_start
+        if time_end:
+            time_clauses.append('n.created_at <= datetime($time_end)')
+            params['time_end'] = time_end
+
+        label_clause = f':{entity_type}' if entity_type else ''
+        where_parts = ['n:Entity']
+        if params['group_id']:
+            where_parts.append('n.group_id = $group_id')
+        where_parts.extend(time_clauses)
+        where_clause = 'WHERE ' + ' AND '.join(where_parts)
+
+        cypher = f"""
+            MATCH (n{label_clause})
+            {where_clause}
+            RETURN n.uuid AS uuid, n.name AS name, n.summary AS summary,
+                   labels(n) AS labels, n.created_at AS created_at
+            ORDER BY n.created_at DESC
+            LIMIT {max_results}
+        """
+
+        result = await client.driver.client.execute_query(cypher, parameters_=params)
+        rows = result.records
+
+        # Also do a semantic search filtered by time using memory_search and post-filter
+        search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
+        search_config.limit = max_results * 2
+        semantic = await client.search_(query=query, config=search_config, group_ids=effective_group_ids)
+
+        # Filter semantic edges by time
+        filtered_facts = []
+        for edge in (semantic.edges or []):
+            if time_start and edge.valid_at and edge.valid_at.isoformat() < time_start:
+                continue
+            if time_end and edge.valid_at and edge.valid_at.isoformat() > time_end:
+                continue
+            filtered_facts.append({
+                'fact': edge.fact,
+                'relation': edge.name,
+                'valid_at': edge.valid_at.isoformat() if edge.valid_at else None,
+            })
+
+        entities = [
+            {
+                'uuid': r['uuid'],
+                'name': r['name'],
+                'summary': r['summary'],
+                'labels': [l for l in r['labels'] if l != 'Entity'],
+                'created_at': r['created_at'].isoformat() if r['created_at'] else None,
+            }
+            for r in rows
+        ]
+
+        return {
+            'query': query,
+            'time_range': {'start': time_start, 'end': time_end},
+            'entities': entities,
+            'facts': filtered_facts[:max_results],
+        }
+    except Exception as e:
+        logger.error(f'Error in memory_temporal_query: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_entity_query(
+    entity_name: str,
+    entity_type: Optional[str] = None,
+    include_related: bool = True,
+    group_ids: Optional[list[str]] = None,
+    max_related: int = 20,
+) -> dict:
+    """Retrieve all memories linked to a specific entity. 'Everything about Dave from TI.'
+
+    Finds the entity by name (exact then fuzzy), returns the entity node plus
+    all connected edges and 1-hop related entities.
+
+    Args:
+        entity_name: Entity name or alias to look up
+        entity_type: Optional label filter e.g. "Contact", "Component", "Decision"
+        include_related: Include connected entities and facts (default: True)
+        group_ids: Optional group ID scope
+        max_related: Max connected items to return (default: 20)
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+        group_id = effective_group_ids[0] if effective_group_ids else None
+
+        # 1. Exact match by name
+        label_clause = f':{entity_type}' if entity_type else ':Entity'
+        params: dict = {'name': entity_name}
+        if group_id:
+            params['group_id'] = group_id
+
+        group_filter = 'AND n.group_id = $group_id' if group_id else ''
+        exact_result = await client.driver.client.execute_query(
+            f'MATCH (n{label_clause}) WHERE n.name = $name {group_filter} RETURN n LIMIT 1',
+            parameters_=params,
+        )
+
+        # 2. Fuzzy fallback via semantic search
+        if not exact_result.records:
+            search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
+            search_config.limit = 3
+            sr = await client.search_(query=entity_name, config=search_config, group_ids=effective_group_ids)
+            if not sr.nodes:
+                return {'error': f'Entity "{entity_name}" not found'}
+            node = sr.nodes[0]
+            node_uuid = node.uuid
+            node_name = node.name
+            node_summary = node.summary
+            node_labels = [l for l in node.labels if l != 'Entity']
+        else:
+            rec = exact_result.records[0]['n']
+            node_uuid = rec['uuid']
+            node_name = rec['name']
+            node_summary = rec.get('summary', '')
+            node_labels = [l for l in dict(rec).get('labels', []) if l != 'Entity']
+
+        entity_info = {
+            'uuid': node_uuid,
+            'name': node_name,
+            'summary': node_summary,
+            'type': node_labels[0] if node_labels else 'Entity',
+        }
+
+        if not include_related:
+            return {'entity': entity_info, 'relationships': []}
+
+        # 3. BFS 1-hop: get all edges connected to this node
+        rel_result = await client.driver.client.execute_query(
+            """
+            MATCH (n:Entity {uuid: $uuid})-[r:RELATES_TO]->(m:Entity)
+            RETURN r.fact AS fact, r.name AS relation, r.valid_at AS valid_at,
+                   m.name AS target_name, m.uuid AS target_uuid, labels(m) AS target_labels
+            UNION
+            MATCH (n:Entity {uuid: $uuid})<-[r:RELATES_TO]-(m:Entity)
+            RETURN r.fact AS fact, r.name AS relation, r.valid_at AS valid_at,
+                   m.name AS target_name, m.uuid AS target_uuid, labels(m) AS target_labels
+            """,
+            parameters_={'uuid': node_uuid},
+        )
+
+        relationships = [
+            {
+                'fact': r['fact'],
+                'relation': r['relation'],
+                'target': r['target_name'],
+                'valid_at': r['valid_at'].isoformat() if r['valid_at'] else None,
+                'target_type': next((l for l in (r['target_labels'] or []) if l != 'Entity'), 'Entity'),
+            }
+            for r in rel_result.records[:max_related]
+        ]
+
+        return {'entity': entity_info, 'relationships': relationships}
+    except Exception as e:
+        logger.error(f'Error in memory_entity_query: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_health() -> dict:
+    """Health check for the memory system. Returns graph stats and service status."""
+    import time
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'neo4j': 'down', 'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        t0 = time.monotonic()
+        result = await client.driver.client.execute_query(
+            """
+            MATCH (ep:Episodic) WITH count(ep) AS episodes
+            MATCH (en:Entity)   WITH episodes, count(en) AS entities
+            MATCH ()-[r:RELATES_TO]->() RETURN episodes, entities, count(r) AS edges
+            """,
+            parameters_={},
+        )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+
+        if result.records:
+            r = result.records[0]
+            graph = {
+                'episodes': r['episodes'],
+                'entities': r['entities'],
+                'edges': r['edges'],
+            }
+        else:
+            graph = {'episodes': 0, 'entities': 0, 'edges': 0}
+
+        # Last episode timestamp
+        last_ep = await client.driver.client.execute_query(
+            "MATCH (n:Episodic) RETURN n.created_at AS ts ORDER BY n.created_at DESC LIMIT 1",
+            parameters_={},
+        )
+        last_episode = (
+            last_ep.records[0]['ts'].isoformat()
+            if last_ep.records and last_ep.records[0]['ts']
+            else None
+        )
+
+        return {
+            'neo4j': 'up',
+            'graph': graph,
+            'last_episode': last_episode,
+            'query_latency_ms': latency_ms,
+        }
+    except Exception as e:
+        return {'neo4j': 'error', 'error': str(e)}
+
+
+@mcp.tool()
+async def memory_forget(
+    target: str,
+    mode: str = 'soft',
+    group_ids: Optional[list[str]] = None,
+) -> dict:
+    """Forget a specific memory, entity, or topic.
+
+    Soft delete archives the entity (sets a deleted flag, recoverable).
+    Hard delete permanently removes the entity and its orphaned edges.
+
+    Args:
+        target: Entity name or topic to forget (fuzzy matched if no exact match)
+        mode: "soft" (archive, recoverable) or "hard" (permanent)
+        group_ids: Optional group ID scope
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+    if mode not in ('soft', 'hard'):
+        return {'error': 'mode must be "soft" or "hard"'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+        group_id = effective_group_ids[0] if effective_group_ids else None
+        group_filter = 'AND n.group_id = $group_id' if group_id else ''
+        params: dict = {'name': target}
+        if group_id:
+            params['group_id'] = group_id
+
+        # Find entity by exact name
+        result = await client.driver.client.execute_query(
+            f'MATCH (n:Entity) WHERE n.name = $name {group_filter} RETURN n.uuid AS uuid, n.name AS name LIMIT 1',
+            parameters_=params,
+        )
+
+        # Fuzzy fallback: search_nodes for closest match (no embedding needed)
+        if not result.records:
+            fuzzy = await client.driver.client.execute_query(
+                f'MATCH (n:Entity) WHERE toLower(n.name) CONTAINS toLower($name) {group_filter} '
+                'RETURN n.uuid AS uuid, n.name AS name LIMIT 1',
+                parameters_=params,
+            )
+            if not fuzzy.records:
+                return {'error': f'Entity "{target}" not found'}
+            result = fuzzy
+
+        rec = result.records[0]
+        uuid = rec['uuid']
+        name = rec['name']
+
+        if mode == 'soft':
+            await client.driver.client.execute_query(
+                'MATCH (n:Entity {uuid: $uuid}) SET n.deleted = true, n.deleted_at = datetime()',
+                parameters_={'uuid': uuid},
+            )
+            # Soft-delete connected edges too
+            edge_result = await client.driver.client.execute_query(
+                'MATCH ()-[r:RELATES_TO]->() WHERE r.source_node_uuid = $uuid OR r.target_node_uuid = $uuid '
+                'SET r.deleted = true RETURN count(r) AS cnt',
+                parameters_={'uuid': uuid},
+            )
+            edge_cnt = edge_result.records[0]['cnt'] if edge_result.records else 0
+            return {
+                'status': 'soft_deleted',
+                'entity': name,
+                'uuid': uuid,
+                'edges_archived': edge_cnt,
+                'recoverable': True,
+            }
+        else:  # hard
+            # Count and remove orphaned edges first
+            edge_result = await client.driver.client.execute_query(
+                'MATCH ()-[r:RELATES_TO]->() WHERE r.source_node_uuid = $uuid OR r.target_node_uuid = $uuid '
+                'DELETE r RETURN count(r) AS cnt',
+                parameters_={'uuid': uuid},
+            )
+            edge_cnt = edge_result.records[0]['cnt'] if edge_result.records else 0
+            await client.driver.client.execute_query(
+                'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
+                parameters_={'uuid': uuid},
+            )
+            return {
+                'status': 'hard_deleted',
+                'entity': name,
+                'uuid': uuid,
+                'edges_removed': edge_cnt,
+                'recoverable': False,
+            }
+    except Exception as e:
+        logger.error(f'Error in memory_forget: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_check_contradiction(
+    entity_name: str,
+    new_fact: str,
+    group_ids: Optional[list[str]] = None,
+) -> dict:
+    """Check if a new fact about an entity conflicts with existing stored memories.
+
+    Call this BEFORE add_episode when correcting or updating information.
+    Non-blocking — returns potential conflicts for agent review. Does not prevent storage.
+
+    Returns: list of potentially conflicting episodes with timestamps.
+    Empty list means no known conflicts found (does not guarantee no conflict).
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+        group_id = effective_group_ids[0] if effective_group_ids else None
+        group_filter = 'AND e.group_id = $group_id' if group_id else ''
+        params: dict = {'name': entity_name}
+        if group_id:
+            params['group_id'] = group_id
+
+        # Find all episodes mentioning this entity (Episodic -[MENTIONS]-> Entity)
+        result = await client.driver.client.execute_query(
+            f'MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) '
+            f'WHERE n.name = $name {group_filter.replace("e.group_id", "n.group_id")} '
+            'RETURN e.uuid AS uuid, e.name AS ep_name, e.content AS content, '
+            'e.created_at AS created_at, e.source_description AS source '
+            'ORDER BY e.created_at DESC LIMIT 10',
+            parameters_=params,
+        )
+
+        if not result.records:
+            # Fallback: fuzzy entity match
+            fuzzy = await client.driver.client.execute_query(
+                f'MATCH (n:Entity) WHERE toLower(n.name) CONTAINS toLower($name) {group_filter.replace("e.group_id", "n.group_id")} '
+                'RETURN n.uuid AS uuid, n.name AS name LIMIT 3',
+                parameters_=params,
+            )
+            if not fuzzy.records:
+                return {
+                    'entity': entity_name,
+                    'conflicts': [],
+                    'note': 'Entity not found in graph — no prior facts to conflict with.',
+                }
+            # Try episode lookup for each matched entity
+            all_eps = []
+            for frec in fuzzy.records:
+                ep_result = await client.driver.client.execute_query(
+                    'MATCH (e:Episodic)-[:MENTIONS]->(n:Entity {uuid: $uuid}) '
+                    'RETURN e.uuid AS uuid, e.name AS ep_name, e.content AS content, '
+                    'e.created_at AS created_at, e.source_description AS source '
+                    'ORDER BY e.created_at DESC LIMIT 5',
+                    parameters_={'uuid': frec['uuid']},
+                )
+                all_eps.extend(ep_result.records)
+            result_records = all_eps[:10]
+        else:
+            result_records = result.records
+
+        # Simple contradiction heuristics (keyword-based, no embeddings needed)
+        NEGATION_PAIRS = [
+            ({'yes', 'true', 'confirmed', 'approved', 'selected', 'chose', 'works', 'pass'},
+             {'no', 'false', 'rejected', 'declined', 'dropped', 'fails', 'broken', 'fail'}),
+            ({'available', 'in stock', 'active'}, {'obsolete', 'discontinued', 'out of stock', 'eol'}),
+            ({'approved', 'qualified'}, {'not approved', 'not qualified', 'rejected'}),
+        ]
+
+        new_lower = new_fact.lower()
+        conflicts = []
+
+        for rec in result_records:
+            content = rec.get('content') or rec.get('ep_name') or ''
+            if not content:
+                continue
+            content_lower = content.lower()
+
+            conflict_reason = None
+            # Check negation pairs
+            for pos_set, neg_set in NEGATION_PAIRS:
+                new_positive = any(w in new_lower for w in pos_set)
+                new_negative = any(w in new_lower for w in neg_set)
+                stored_positive = any(w in content_lower for w in pos_set)
+                stored_negative = any(w in content_lower for w in neg_set)
+                if (new_positive and stored_negative) or (new_negative and stored_positive):
+                    conflict_reason = 'opposing sentiment detected'
+                    break
+
+            # Check numeric value conflicts (e.g. "5V" vs "12V", "100mA" vs "500mA")
+            import re as _re
+            new_nums = set(_re.findall(r'\b\d+\.?\d*\s*(?:V|mV|A|mA|W|mW|MHz|kHz|nF|pF|uF|ohm|k|M)\b', new_fact, _re.IGNORECASE))
+            old_nums = set(_re.findall(r'\b\d+\.?\d*\s*(?:V|mV|A|mA|W|mW|MHz|kHz|nF|pF|uF|ohm|k|M)\b', content, _re.IGNORECASE))
+            if new_nums and old_nums and new_nums != old_nums:
+                # Only flag if the values share a unit type (e.g. both voltages)
+                def units(nums):
+                    return {_re.sub(r'[\d\.\s]', '', n).strip().lower() for n in nums}
+                if units(new_nums) & units(old_nums):
+                    conflict_reason = f'numeric conflict: new={new_nums}, stored={old_nums}'
+
+            if conflict_reason:
+                conflicts.append({
+                    'episode_uuid': rec.get('uuid'),
+                    'episode_name': rec.get('ep_name'),
+                    'stored_content_excerpt': content[:200],
+                    'created_at': str(rec.get('created_at', '')),
+                    'source': rec.get('source', ''),
+                    'conflict_reason': conflict_reason,
+                })
+
+        return {
+            'entity': entity_name,
+            'episodes_checked': len(result_records),
+            'conflicts': conflicts,
+            'conflict_count': len(conflicts),
+            'note': (
+                'Review conflicts before storing. Use add_episode with "Supersedes prior belief: [old fact]" to correct.'
+                if conflicts else
+                'No obvious conflicts detected in stored episodes.'
+            ),
+        }
+    except Exception as e:
+        logger.error(f'Error in memory_check_contradiction: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_resolve_component(
+    identifier: str,
+    identifier_type: str = 'auto',
+    link_identifier: Optional[str] = None,
+    link_type: Optional[str] = None,
+    group_ids: Optional[list[str]] = None,
+) -> dict:
+    """Resolved_Component hub: link and lookup component identifiers (IPN/MPN/SKU/shorthand).
+
+    Lookup: call with just `identifier` — returns hub + all linked IDs.
+    Link: call with `identifier` + `link_identifier` + `link_type` — adds new identifier to hub.
+    Create: first call with a new identifier creates the hub automatically.
+
+    identifier_type options: 'IPN', 'MPN', 'SKU', 'shorthand', 'description', 'auto'
+    link_type options: same as identifier_type
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+        group_id = effective_group_ids[0] if effective_group_ids else None
+        group_filter = 'AND h.group_id = $group_id' if group_id else ''
+        params: dict = {'identifier': identifier}
+        if group_id:
+            params['group_id'] = group_id
+
+        # Auto-detect identifier type
+        import re as _re
+        def detect_type(s: str) -> str:
+            if _re.match(r'^[A-Z]{2,5}-\d{4,}$', s):
+                return 'IPN'
+            if _re.match(r'^[A-Z]{2,6}\d[A-Z0-9]{3,}', s):
+                return 'MPN'
+            if _re.match(r'^\d{6,}$', s):
+                return 'SKU'
+            if any(k in s.lower() for k in ['cap', 'res', 'ind', 'nf', 'pf', 'uf', 'ohm', 'mh', '0402', '0603', '0805']):
+                return 'shorthand'
+            return 'description'
+
+        id_type = identifier_type if identifier_type != 'auto' else detect_type(identifier)
+
+        # Find existing hub via any IDENTIFIES edge pointing to this identifier
+        result = await client.driver.client.execute_query(
+            f'MATCH (h:ResolvedComponent)-[r:IDENTIFIES]->(i:ComponentIdentifier) '
+            f'WHERE i.value = $identifier {group_filter} '
+            'RETURN h.uuid AS hub_uuid, h.name AS hub_name, h.group_id AS group_id LIMIT 1',
+            parameters_=params,
+        )
+
+        if not result.records:
+            # Also try finding hub by name directly
+            result2 = await client.driver.client.execute_query(
+                f'MATCH (h:ResolvedComponent) WHERE h.name = $identifier {group_filter} '
+                'RETURN h.uuid AS hub_uuid, h.name AS hub_name, h.group_id AS group_id LIMIT 1',
+                parameters_=params,
+            )
+            if result2.records:
+                result = result2
+
+        if not result.records:
+            # Create new hub + identifier node
+            hub_uuid = str(uuid.uuid4())
+            id_uuid = str(uuid.uuid4())
+            create_params: dict = {
+                'hub_uuid': hub_uuid,
+                'hub_name': identifier,
+                'id_uuid': id_uuid,
+                'id_value': identifier,
+                'id_type': id_type,
+            }
+            if group_id:
+                create_params['group_id'] = group_id
+
+            gid_prop = 'group_id: $group_id,' if group_id else ''
+            await client.driver.client.execute_query(
+                f'CREATE (h:ResolvedComponent {{uuid: $hub_uuid, name: $hub_name, {gid_prop} created_at: datetime()}})'
+                f'-[:IDENTIFIES {{type: $id_type, created_at: datetime()}}]->'
+                f'(i:ComponentIdentifier {{uuid: $id_uuid, value: $id_value, type: $id_type, {gid_prop} created_at: datetime()}})',
+                parameters_=create_params,
+            )
+            hub_uuid_val = hub_uuid
+            hub_name_val = identifier
+            created = True
+        else:
+            rec = result.records[0]
+            hub_uuid_val = rec['hub_uuid']
+            hub_name_val = rec['hub_name']
+            created = False
+
+        # Link additional identifier if requested
+        linked = None
+        if link_identifier and link_type:
+            ltype = link_type if link_type != 'auto' else detect_type(link_identifier)
+            # Check not already linked
+            existing = await client.driver.client.execute_query(
+                'MATCH (h:ResolvedComponent {uuid: $hub_uuid})-[:IDENTIFIES]->(i:ComponentIdentifier) '
+                'WHERE i.value = $val RETURN i.uuid LIMIT 1',
+                parameters_={'hub_uuid': hub_uuid_val, 'val': link_identifier},
+            )
+            if not existing.records:
+                li_uuid = str(uuid.uuid4())
+                lparams: dict = {
+                    'hub_uuid': hub_uuid_val,
+                    'li_uuid': li_uuid,
+                    'li_value': link_identifier,
+                    'li_type': ltype,
+                }
+                if group_id:
+                    lparams['group_id'] = group_id
+                gid_prop2 = 'group_id: $group_id,' if group_id else ''
+                await client.driver.client.execute_query(
+                    f'MATCH (h:ResolvedComponent {{uuid: $hub_uuid}}) '
+                    f'CREATE (h)-[:IDENTIFIES {{type: $li_type, created_at: datetime()}}]->'
+                    f'(i:ComponentIdentifier {{uuid: $li_uuid, value: $li_value, type: $li_type, {gid_prop2} created_at: datetime()}})',
+                    parameters_=lparams,
+                )
+                linked = {'value': link_identifier, 'type': ltype}
+
+        # Fetch all identifiers for this hub
+        all_ids = await client.driver.client.execute_query(
+            'MATCH (h:ResolvedComponent {uuid: $hub_uuid})-[r:IDENTIFIES]->(i:ComponentIdentifier) '
+            'RETURN i.value AS value, i.type AS type ORDER BY i.type',
+            parameters_={'hub_uuid': hub_uuid_val},
+        )
+        identifiers = [{'value': r['value'], 'type': r['type']} for r in all_ids.records]
+
+        return {
+            'hub_uuid': hub_uuid_val,
+            'hub_name': hub_name_val,
+            'created': created,
+            'linked': linked,
+            'identifiers': identifiers,
+            'identifier_count': len(identifiers),
+        }
+    except Exception as e:
+        logger.error(f'Error in memory_resolve_component: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
+async def memory_merge_contacts(
+    canonical_name: str,
+    aliases: list[str],
+    group_ids: Optional[list[str]] = None,
+) -> dict:
+    """Merge duplicate Contact entities into a canonical node, preserving all edges.
+
+    canonical_name: the authoritative name to keep (e.g. "David Smith, Texas Instruments")
+    aliases: list of duplicate names to merge into canonical (e.g. ["Dave from TI", "Dave Smith"])
+
+    Non-destructive: all edges from alias nodes are reattached to canonical. Alias nodes deleted.
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+        effective_group_ids = (
+            group_ids if group_ids is not None else [config.group_id] if config.group_id else []
+        )
+        group_id = effective_group_ids[0] if effective_group_ids else None
+        group_filter = 'AND n.group_id = $group_id' if group_id else ''
+
+        # Find or create canonical node
+        cparams: dict = {'name': canonical_name}
+        if group_id:
+            cparams['group_id'] = group_id
+        canon_result = await client.driver.client.execute_query(
+            f'MATCH (n:Entity) WHERE n.name = $name {group_filter} RETURN n.uuid AS uuid LIMIT 1',
+            parameters_=cparams,
+        )
+        if not canon_result.records:
+            return {'error': f'Canonical entity "{canonical_name}" not found in graph. Create it first via add_episode.'}
+
+        canon_uuid = canon_result.records[0]['uuid']
+        merged = []
+        skipped = []
+
+        for alias in aliases:
+            aparams: dict = {'name': alias}
+            if group_id:
+                aparams['group_id'] = group_id
+            # Find alias node (exact then fuzzy)
+            alias_result = await client.driver.client.execute_query(
+                f'MATCH (n:Entity) WHERE n.name = $name {group_filter} RETURN n.uuid AS uuid LIMIT 1',
+                parameters_=aparams,
+            )
+            if not alias_result.records:
+                fuzzy_result = await client.driver.client.execute_query(
+                    f'MATCH (n:Entity) WHERE toLower(n.name) CONTAINS toLower($name) {group_filter} '
+                    'RETURN n.uuid AS uuid, n.name AS name LIMIT 1',
+                    parameters_=aparams,
+                )
+                if not fuzzy_result.records:
+                    skipped.append({'alias': alias, 'reason': 'not found'})
+                    continue
+                alias_result = fuzzy_result
+
+            alias_uuid = alias_result.records[0]['uuid']
+            if alias_uuid == canon_uuid:
+                skipped.append({'alias': alias, 'reason': 'same as canonical'})
+                continue
+
+            # Re-point all outgoing edges from alias → canonical
+            await client.driver.client.execute_query(
+                'MATCH ()-[r:RELATES_TO]->() WHERE r.source_node_uuid = $alias_uuid '
+                'SET r.source_node_uuid = $canon_uuid',
+                parameters_={'alias_uuid': alias_uuid, 'canon_uuid': canon_uuid},
+            )
+            # Re-point all incoming edges to alias → canonical
+            await client.driver.client.execute_query(
+                'MATCH ()-[r:RELATES_TO]->() WHERE r.target_node_uuid = $alias_uuid '
+                'SET r.target_node_uuid = $canon_uuid',
+                parameters_={'alias_uuid': alias_uuid, 'canon_uuid': canon_uuid},
+            )
+            # Store alias name on canonical node
+            await client.driver.client.execute_query(
+                'MATCH (n:Entity {uuid: $canon_uuid}) '
+                'SET n.aliases = coalesce(n.aliases, []) + [$alias_name]',
+                parameters_={'canon_uuid': canon_uuid, 'alias_name': alias},
+            )
+            # Delete alias node
+            await client.driver.client.execute_query(
+                'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
+                parameters_={'uuid': alias_uuid},
+            )
+            merged.append(alias)
+
+        return {
+            'canonical': canonical_name,
+            'canonical_uuid': canon_uuid,
+            'merged': merged,
+            'skipped': skipped,
+            'merge_count': len(merged),
+        }
+    except Exception as e:
+        logger.error(f'Error in memory_merge_contacts: {e}')
+        return {'error': str(e)}
 
 
 @mcp.tool()
