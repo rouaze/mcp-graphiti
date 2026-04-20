@@ -736,6 +736,30 @@ async def memory_search(
         live_nodes = [n for n in (results.nodes or []) if n.uuid not in deleted_node_uuids][:num_results]
         live_episodes = (results.episodes or [])[:num_results]
 
+        # Negation-aware rerank — demote results whose negation polarity mismatches query.
+        # Embedding cosine treats "Pierre never contacted X" as similar to "Pierre works with X"
+        # because vocabulary overlaps; this restores polarity signal.
+        import re as _re_neg
+        _NEG_TERMS = ['never', 'no engineering', 'no involvement', 'no longer', 'not involved',
+                      'rejected', 'declined', 'dropped', 'discontinued', 'obsolete',
+                      'never contacted', 'no contact', 'no relationship']
+        def _has_neg(text: str) -> bool:
+            if not text: return False
+            t = text.lower()
+            return any(term in t for term in _NEG_TERMS)
+        q_neg = _has_neg(query)
+        def _rerank(items, get_text):
+            aligned, mis = [], []
+            for it in items:
+                if _has_neg(get_text(it)) == q_neg:
+                    aligned.append(it)
+                else:
+                    mis.append(it)
+            return aligned + mis
+        live_episodes = _rerank(live_episodes, lambda e: e.content or '')
+        live_nodes = _rerank(live_nodes, lambda n: (n.summary or '') + ' ' + (n.name or ''))
+        live_edges = _rerank(live_edges, lambda e: e.fact or '')
+
         facts = [
             {'fact': e.fact, 'relation': e.name, 'valid_at': e.valid_at.isoformat() if e.valid_at else None}
             for e in live_edges
