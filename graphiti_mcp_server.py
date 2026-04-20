@@ -105,6 +105,9 @@ class GraphitiConfig(BaseModel):
     openai_base_url: Optional[str] = None
     model_name: Optional[str] = None
     embedding_model: str = 'text-embedding-3-large'
+    embedding_provider: str = 'cloud'   # 'cloud' (LogiQ/OpenAI) or 'local' (Ollama)
+    embedding_base_url: Optional[str] = None  # override for local: http://localhost:11434/v1
+    embedding_dim: int = 1024           # 3072 for text-embedding-3-large, 768 for nomic-embed-text
     group_id: Optional[str] = None
     use_custom_entities: bool = False
     # entity_subset: Optional[list[str]] = None # REMOVED: This is now controlled by loading mechanism via --entities arg
@@ -119,6 +122,9 @@ class GraphitiConfig(BaseModel):
         openai_base_url = os.environ.get('OPENAI_BASE_URL')
         model_name = os.environ.get('MODEL_NAME')
         embedding_model = os.environ.get('EMBEDDING_MODEL', 'text-embedding-3-large')
+        embedding_provider = os.environ.get('EMBEDDING_PROVIDER', 'cloud').lower()
+        embedding_base_url = os.environ.get('EMBEDDING_BASE_URL')  # local override
+        embedding_dim = int(os.environ.get('EMBEDDING_DIM', '1024'))
 
         # Environment context check for password hardening
         # Use GRAPHITI_ENV if set, else treat as non-dev
@@ -140,6 +146,9 @@ class GraphitiConfig(BaseModel):
             openai_base_url=openai_base_url,
             model_name=model_name,
             embedding_model=embedding_model,
+            embedding_provider=embedding_provider,
+            embedding_base_url=embedding_base_url,
+            embedding_dim=embedding_dim,
         )
 
 
@@ -252,11 +261,31 @@ async def initialize_graphiti(llm_client: Optional[LLMClient] = None, destroy_gr
         raise ValueError('NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD must be set')
 
     from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
-    embedder = OpenAIEmbedder(config=OpenAIEmbedderConfig(
-        api_key=config.openai_api_key or os.environ.get('OPENAI_API_KEY', ''),
-        base_url=config.openai_base_url or os.environ.get('OPENAI_BASE_URL'),
-        embedding_model=config.embedding_model,
-    ))
+    if config.embedding_provider == 'local':
+        # Local Ollama — OpenAI-compatible endpoint, no auth required
+        embedder = OpenAIEmbedder(config=OpenAIEmbedderConfig(
+            api_key='ollama',
+            base_url=config.embedding_base_url or 'http://localhost:11434/v1',
+            embedding_model=config.embedding_model,
+            embedding_dim=config.embedding_dim,
+        ))
+        logger.info(
+            f'Embedding provider: local (Ollama) '
+            f'model={config.embedding_model} dim={config.embedding_dim} '
+            f'url={config.embedding_base_url or "http://localhost:11434/v1"}'
+        )
+    else:
+        # Cloud — LogiQ gateway or OpenAI
+        embedder = OpenAIEmbedder(config=OpenAIEmbedderConfig(
+            api_key=config.openai_api_key or os.environ.get('OPENAI_API_KEY', ''),
+            base_url=config.openai_base_url or os.environ.get('OPENAI_BASE_URL'),
+            embedding_model=config.embedding_model,
+            embedding_dim=config.embedding_dim,
+        ))
+        logger.info(
+            f'Embedding provider: cloud '
+            f'model={config.embedding_model} dim={config.embedding_dim}'
+        )
 
     graphiti_client = Graphiti(
         uri=config.neo4j_uri,
@@ -549,6 +578,17 @@ async def search_nodes(
         if not search_results.nodes:
             return NodeSearchResponse(message='No relevant nodes found', nodes=[])
 
+        # Filter soft-deleted nodes
+        node_uuids = [n.uuid for n in search_results.nodes if n.uuid]
+        deleted_uuids: set[str] = set()
+        if node_uuids:
+            d = await client.driver.client.execute_query(
+                'MATCH (n:Entity) WHERE n.uuid IN $uuids AND n.deleted = true RETURN n.uuid AS uuid',
+                parameters_={'uuids': node_uuids},
+            )
+            deleted_uuids = {rec['uuid'] for rec in d.records}
+        live_nodes = [n for n in search_results.nodes if n.uuid not in deleted_uuids]
+
         # Format the node results
         formatted_nodes: list[NodeResult] = [
             {
@@ -560,7 +600,7 @@ async def search_nodes(
                 'created_at': node.created_at.isoformat(),
                 'attributes': node.attributes if hasattr(node, 'attributes') else {},
             }
-            for node in search_results.nodes
+            for node in live_nodes
         ]
 
         return NodeSearchResponse(message='Nodes retrieved successfully', nodes=formatted_nodes)
@@ -602,17 +642,29 @@ async def search_facts(
         # Use cast to help the type checker understand that graphiti_client is not None
         client = cast(Graphiti, graphiti_client)
 
+        # Over-fetch to compensate for soft-delete filter losses
         relevant_edges = await client.search(
             group_ids=effective_group_ids,
             query=query,
-            num_results=max_facts,
+            num_results=max_facts * 2,
             center_node_uuid=center_node_uuid,
         )
 
         if not relevant_edges:
             return {'message': 'No relevant facts found', 'facts': []}
 
-        facts = [format_fact_result(edge) for edge in relevant_edges]
+        # Filter soft-deleted edges
+        edge_uuids = [e.uuid for e in relevant_edges if e.uuid]
+        deleted_uuids: set[str] = set()
+        if edge_uuids:
+            d = await client.driver.client.execute_query(
+                'MATCH ()-[e:RELATES_TO]->() WHERE e.uuid IN $uuids AND e.deleted = true RETURN e.uuid AS uuid',
+                parameters_={'uuids': edge_uuids},
+            )
+            deleted_uuids = {rec['uuid'] for rec in d.records}
+        live_edges = [e for e in relevant_edges if e.uuid not in deleted_uuids][:max_facts]
+
+        facts = [format_fact_result(edge) for edge in live_edges]
         return {'message': 'Facts retrieved successfully', 'facts': facts}
     except Exception as e:
         error_msg = str(e)
@@ -650,23 +702,51 @@ async def memory_search(
         search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
         search_config.limit = num_results
 
+        # Over-fetch to compensate for post-filter losses
+        search_config.limit = num_results * 2
         results = await client.search_(
             query=query,
             config=search_config,
             group_ids=effective_group_ids,
         )
 
+        # Filter soft-deleted entities + edges. Graphiti's search_() does NOT apply
+        # the deleted=true filter natively, so memory_forget(mode='soft') has no
+        # effect on subsequent search results without this post-filter.
+        deleted_node_uuids: set[str] = set()
+        deleted_edge_uuids: set[str] = set()
+        if results.nodes:
+            node_uuids = [n.uuid for n in results.nodes if n.uuid]
+            if node_uuids:
+                d = await client.driver.client.execute_query(
+                    'MATCH (n:Entity) WHERE n.uuid IN $uuids AND n.deleted = true RETURN n.uuid AS uuid',
+                    parameters_={'uuids': node_uuids},
+                )
+                deleted_node_uuids = {rec['uuid'] for rec in d.records}
+        if results.edges:
+            edge_uuids = [e.uuid for e in results.edges if e.uuid]
+            if edge_uuids:
+                d = await client.driver.client.execute_query(
+                    'MATCH ()-[e:RELATES_TO]->() WHERE e.uuid IN $uuids AND e.deleted = true RETURN e.uuid AS uuid',
+                    parameters_={'uuids': edge_uuids},
+                )
+                deleted_edge_uuids = {rec['uuid'] for rec in d.records}
+
+        live_edges = [e for e in (results.edges or []) if e.uuid not in deleted_edge_uuids][:num_results]
+        live_nodes = [n for n in (results.nodes or []) if n.uuid not in deleted_node_uuids][:num_results]
+        live_episodes = (results.episodes or [])[:num_results]
+
         facts = [
             {'fact': e.fact, 'relation': e.name, 'valid_at': e.valid_at.isoformat() if e.valid_at else None}
-            for e in (results.edges or [])
+            for e in live_edges
         ]
         entities = [
             {'name': n.name, 'summary': n.summary, 'labels': n.labels}
-            for n in (results.nodes or [])
+            for n in live_nodes
         ]
         episodes = [
             {'name': ep.name, 'content': (ep.content or '')[:300]}
-            for ep in (results.episodes or [])
+            for ep in live_episodes
         ]
 
         return {
@@ -674,6 +754,7 @@ async def memory_search(
             'entities': entities,
             'episodes': episodes,
             'total': len(facts) + len(entities) + len(episodes),
+            'deleted_filtered': len(deleted_node_uuids) + len(deleted_edge_uuids),
         }
     except Exception as e:
         logger.error(f'Error in memory_search: {e}')
@@ -731,6 +812,9 @@ async def memory_temporal_query(
         where_parts.extend(time_clauses)
         where_clause = 'WHERE ' + ' AND '.join(where_parts)
 
+        # Filter soft-deleted entities — Graphiti's deleted=true flag set by memory_forget
+        where_parts.append('(n.deleted IS NULL OR n.deleted = false)')
+        where_clause = 'WHERE ' + ' AND '.join(where_parts)
         cypher = f"""
             MATCH (n{label_clause})
             {where_clause}
@@ -822,19 +906,30 @@ async def memory_entity_query(
             params['group_id'] = group_id
 
         group_filter = 'AND n.group_id = $group_id' if group_id else ''
+        # Filter soft-deleted entities
         exact_result = await client.driver.client.execute_query(
-            f'MATCH (n{label_clause}) WHERE n.name = $name {group_filter} RETURN n LIMIT 1',
+            f'MATCH (n{label_clause}) WHERE n.name = $name {group_filter} '
+            f'AND (n.deleted IS NULL OR n.deleted = false) RETURN n LIMIT 1',
             parameters_=params,
         )
 
         # 2. Fuzzy fallback via semantic search
         if not exact_result.records:
             search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
-            search_config.limit = 3
+            search_config.limit = 6
             sr = await client.search_(query=entity_name, config=search_config, group_ids=effective_group_ids)
-            if not sr.nodes:
+            # Filter soft-deleted from semantic results too
+            live_nodes = []
+            if sr.nodes:
+                ck = await client.driver.client.execute_query(
+                    'MATCH (n:Entity) WHERE n.uuid IN $uuids AND n.deleted = true RETURN n.uuid AS uuid',
+                    parameters_={'uuids': [n.uuid for n in sr.nodes if n.uuid]},
+                )
+                deleted_uuids = {rec['uuid'] for rec in ck.records}
+                live_nodes = [n for n in sr.nodes if n.uuid not in deleted_uuids]
+            if not live_nodes:
                 return {'error': f'Entity "{entity_name}" not found'}
-            node = sr.nodes[0]
+            node = live_nodes[0]
             node_uuid = node.uuid
             node_name = node.name
             node_summary = node.summary
@@ -856,14 +951,18 @@ async def memory_entity_query(
         if not include_related:
             return {'entity': entity_info, 'relationships': []}
 
-        # 3. BFS 1-hop: get all edges connected to this node
+        # 3. BFS 1-hop: get all edges connected to this node — exclude soft-deleted
         rel_result = await client.driver.client.execute_query(
             """
             MATCH (n:Entity {uuid: $uuid})-[r:RELATES_TO]->(m:Entity)
+            WHERE (r.deleted IS NULL OR r.deleted = false)
+              AND (m.deleted IS NULL OR m.deleted = false)
             RETURN r.fact AS fact, r.name AS relation, r.valid_at AS valid_at,
                    m.name AS target_name, m.uuid AS target_uuid, labels(m) AS target_labels
             UNION
             MATCH (n:Entity {uuid: $uuid})<-[r:RELATES_TO]-(m:Entity)
+            WHERE (r.deleted IS NULL OR r.deleted = false)
+              AND (m.deleted IS NULL OR m.deleted = false)
             RETURN r.fact AS fact, r.name AS relation, r.valid_at AS valid_at,
                    m.name AS target_name, m.uuid AS target_uuid, labels(m) AS target_labels
             """,
@@ -1106,13 +1205,17 @@ async def memory_check_contradiction(
         else:
             result_records = result.records
 
-        # Simple contradiction heuristics (keyword-based, no embeddings needed)
+        # Simple contradiction heuristics (keyword-based, word-boundary safe)
         NEGATION_PAIRS = [
             ({'yes', 'true', 'confirmed', 'approved', 'selected', 'chose', 'works', 'pass'},
              {'no', 'false', 'rejected', 'declined', 'dropped', 'fails', 'broken', 'fail'}),
             ({'available', 'in stock', 'active'}, {'obsolete', 'discontinued', 'out of stock', 'eol'}),
             ({'approved', 'qualified'}, {'not approved', 'not qualified', 'rejected'}),
         ]
+
+        import re as _re_neg
+        def _has_word(text: str, word: str) -> bool:
+            return _re_neg.search(r'\b' + _re_neg.escape(word) + r'\b', text, _re_neg.IGNORECASE) is not None
 
         new_lower = new_fact.lower()
         conflicts = []
@@ -1124,12 +1227,12 @@ async def memory_check_contradiction(
             content_lower = content.lower()
 
             conflict_reason = None
-            # Check negation pairs
+            # Check negation pairs — whole-word match avoids "no" in "noise"
             for pos_set, neg_set in NEGATION_PAIRS:
-                new_positive = any(w in new_lower for w in pos_set)
-                new_negative = any(w in new_lower for w in neg_set)
-                stored_positive = any(w in content_lower for w in pos_set)
-                stored_negative = any(w in content_lower for w in neg_set)
+                new_positive = any(_has_word(new_lower, w) for w in pos_set)
+                new_negative = any(_has_word(new_lower, w) for w in neg_set)
+                stored_positive = any(_has_word(content_lower, w) for w in pos_set)
+                stored_negative = any(_has_word(content_lower, w) for w in neg_set)
                 if (new_positive and stored_negative) or (new_negative and stored_positive):
                     conflict_reason = 'opposing sentiment detected'
                     break
