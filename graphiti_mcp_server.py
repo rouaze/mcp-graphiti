@@ -443,40 +443,27 @@ async def add_episode(
         episode_body_str = episode_body
         logger.debug(f"Using provided episode_body string (length: {len(episode_body_str)})")
 
-        # Define the episode processing function (captures current variables)
-        async def process_episode():
-            # ---> Logging <---
+        # Define the episode processing function (captures current variables).
+        # raise_on_error=True surfaces exceptions to the caller (sync path);
+        # False preserves the legacy "log and swallow" behavior used by the
+        # async queue worker.
+        async def process_episode(raise_on_error: bool = False):
             logger.info(f"[BG Task - {group_id_str}] Starting processing for episode '{name}' (format: {format})")
-            processed_body: Union[str, Dict, List] = episode_body_str # Default to string
-            
+            processed_body: Union[str, Dict, List] = episode_body_str  # Default to string
+
             try:
-                # Attempt JSON parsing ONLY if format is json, INSIDE the background task
                 if source_type == EpisodeType.json:
                     try:
                         logger.debug(f"[BG Task - {group_id_str}] Attempting to parse episode_body as JSON")
                         processed_body = json.loads(episode_body_str)
                         logger.debug(f"[BG Task - {group_id_str}] Successfully parsed JSON.")
-                        # NOTE: We pass the original string to client.add_episode,
-                        # as the core library currently expects a string even for JSON source.
-                        # If the core library is updated to accept dict/list, change `episode_body=episode_body_str` below.
                     except json.JSONDecodeError as json_err:
                         logger.error(f"[BG Task - {group_id_str}] Invalid JSON in episode_body for episode '{name}': {json_err}. Processing as text.")
-                        # Fallback: Process as text if JSON parsing fails? Or raise error?
-                        # For now, let's proceed but log the error. The core library might handle it gracefully or fail.
-                        # Alternatively, uncomment the next line to stop processing on bad JSON:
-                        # raise ValueError(f"Invalid JSON provided for format='json': {json_err}") from json_err
-                
-                # --- MODIFIED: Always use all currently loaded/registered entities ---
-                # The decision of which entities are available is made at server startup
-                # based on the --entities argument and loaded modules.
+
                 from entities import get_entities
                 entities_to_use = get_entities()
                 logger.info(f"Using all currently registered entities for episode processing: {list(entities_to_use.keys())}")
-                # --- End Modification ---
 
-                # Call the core library function
-                # IMPORTANT: Pass episode_body_str for now, even if format='json',
-                # as graphiti-core expects a string.
                 await client.add_episode(
                     name=name,
                     episode_body=episode_body_str,
@@ -494,37 +481,100 @@ async def add_episode(
 
                 logger.info(f"[BG Task - {group_id_str}] Successfully processed episode '{name}'")
             except ValidationError as ve:
-                # Format Pydantic validation errors for better readability
                 error_details = []
                 for error in ve.errors():
                     loc = " -> ".join(map(str, error["loc"]))
                     msg = error["msg"]
-                    inp = error.get("input", "N/A") # Get input if available
+                    inp = error.get("input", "N/A")
                     error_details.append(f"  Field: '{loc}', Input: {inp!r}, Error: {msg}")
                 formatted_errors = "\n".join(error_details)
                 logger.error(
                     f"[BG Task - {group_id_str}] Pydantic Validation Error processing episode '{name}':\n{formatted_errors}\n--- Traceback ---\n{traceback.format_exc()}"
                 )
+                if raise_on_error:
+                    raise
             except Exception as e:
-                # Catch other exceptions
                 logger.error(
                     f"[BG Task - {group_id_str}] Unexpected Error processing episode '{name}': {e}\n--- Traceback ---\n{traceback.format_exc()}"
                 )
-                # Optionally, you could implement a way to notify the client of background errors
+                if raise_on_error:
+                    raise
 
         # --- SYNC PATH (default, durable) ---
         if wait_for_completion:
             logger.debug(f"wait_for_completion=True — running process_episode inline for '{name}'")
             try:
-                await process_episode()
+                await process_episode(raise_on_error=True)
             except Exception as e:
-                # process_episode catches its own exceptions and logs them, but if a
-                # bare exception escapes (rare) we still want to surface it.
-                error_msg = str(e)
-                logger.error(f"Synchronous add_episode failed for '{name}': {error_msg}")
-                return {'error': f"Episode '{name}' failed: {error_msg}"}
-            # Verify the write actually landed in Neo4j (process_episode swallows
-            # ValidationError + generic Exception and only logs them).
+                # Map specific exception types to actionable error messages so the
+                # caller knows whether to retry, fix env, restart Ollama, etc.
+                from graphiti_core.llm_client.errors import (
+                    RateLimitError as GraphitiRateLimitError,
+                    RefusalError,
+                    EmptyResponseError,
+                )
+                try:
+                    from openai import (
+                        RateLimitError as OpenAIRateLimitError,
+                        AuthenticationError as OpenAIAuthError,
+                        APIConnectionError,
+                        APITimeoutError,
+                        BadRequestError,
+                        PermissionDeniedError,
+                    )
+                except ImportError:
+                    OpenAIRateLimitError = OpenAIAuthError = APIConnectionError = None
+                    APITimeoutError = BadRequestError = PermissionDeniedError = None
+
+                if isinstance(e, (GraphitiRateLimitError,)) or (OpenAIRateLimitError and isinstance(e, OpenAIRateLimitError)):
+                    msg = (
+                        f"LLM rate limit hit. Check LogiQ dashboard or wait ~60s. "
+                        f"If your dashboard shows no limit, check OPENAI_BASE_URL "
+                        f"({os.environ.get('OPENAI_BASE_URL', '<unset>')}) is correct. "
+                        f"Underlying error: {e}"
+                    )
+                elif OpenAIAuthError and isinstance(e, OpenAIAuthError):
+                    msg = (
+                        f"LLM authentication failed (HTTP 401). OPENAI_API_KEY may be missing, "
+                        f"expired, or rejected by the gateway. Underlying error: {e}"
+                    )
+                elif PermissionDeniedError and isinstance(e, PermissionDeniedError):
+                    msg = f"LLM permission denied (HTTP 403): model '{config.model_name}' not allowed for this key. Underlying error: {e}"
+                elif APITimeoutError and isinstance(e, APITimeoutError):
+                    msg = f"LLM call timed out talking to {os.environ.get('OPENAI_BASE_URL', '<unset>')}. Underlying error: {e}"
+                elif APIConnectionError and isinstance(e, APIConnectionError):
+                    msg = (
+                        f"LLM gateway unreachable at {os.environ.get('OPENAI_BASE_URL', '<unset>')}. "
+                        f"Network down or proxy misconfigured. Underlying error: {e}"
+                    )
+                elif BadRequestError and isinstance(e, BadRequestError):
+                    msg = f"LLM rejected request (HTTP 400) — likely model parameter mismatch or content too long. Underlying error: {e}"
+                elif isinstance(e, RefusalError):
+                    msg = f"LLM refused to extract entities from this content. Underlying error: {e}"
+                elif isinstance(e, EmptyResponseError):
+                    msg = f"LLM returned empty response (often a transient gateway issue). Underlying error: {e}"
+                elif isinstance(e, ValidationError):
+                    msg = (
+                        f"LLM produced JSON that doesn't match the expected entity schema "
+                        f"(stochastic gpt-4o-mini failure — usually transient, retry once). Underlying error: {e}"
+                    )
+                else:
+                    # Check Ollama embedding failure heuristically (graphiti calls openai-compat
+                    # client against http://localhost:11434/v1, so failures often look like httpx errors)
+                    em_url = os.environ.get('EMBEDDING_BASE_URL', '')
+                    err_str = str(e).lower()
+                    if 'localhost:11434' in err_str or 'connection refused' in err_str or 'connection error' in err_str:
+                        msg = (
+                            f"Embedding call failed — is Ollama running on {em_url or 'localhost:11434'}? "
+                            f"Try `pgrep ollama` or `ollama list`. Underlying error: {e}"
+                        )
+                    else:
+                        msg = f"Episode '{name}' processing failed: {type(e).__name__}: {e}"
+
+                logger.error(f"Synchronous add_episode failed for '{name}': {msg}")
+                return {'error': msg}
+            # Verify the write actually landed in Neo4j (defense-in-depth — even if
+            # process_episode returned without raising, confirm the row exists).
             try:
                 verify = await client.driver.client.execute_query(
                     'MATCH (e:Episodic) WHERE e.name = $name AND e.group_id = $g '
@@ -532,7 +582,7 @@ async def add_episode(
                     parameters_={'name': name, 'g': group_id_str},
                 )
                 if not verify.records:
-                    return {'error': f"Episode '{name}' did not write to graph (extraction failed silently — check server logs for ValidationError or LLM error)"}
+                    return {'error': f"Episode '{name}' did not write to graph despite no exception — check server logs for [BG Task - {group_id_str}] entries"}
                 return {'message': f"Episode '{name}' added (durable, sync). uuid={verify.records[0]['uuid']}"}
             except Exception as e:
                 return {'error': f"Episode '{name}' write verification failed: {e}"}
