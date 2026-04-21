@@ -108,6 +108,8 @@ class GraphitiConfig(BaseModel):
     embedding_provider: str = 'cloud'   # 'cloud' (LogiQ/OpenAI) or 'local' (Ollama)
     embedding_base_url: Optional[str] = None  # override for local: http://localhost:11434/v1
     embedding_dim: int = 1024           # 3072 for text-embedding-3-large, 768 for nomic-embed-text
+    llm_provider: str = 'openai'        # 'openai' (LogiQ /openai/v1) or 'anthropic' (LogiQ /anthropic/v1)
+    anthropic_base_url: Optional[str] = None  # override Anthropic endpoint
     group_id: Optional[str] = None
     use_custom_entities: bool = False
     # entity_subset: Optional[list[str]] = None # REMOVED: This is now controlled by loading mechanism via --entities arg
@@ -125,6 +127,8 @@ class GraphitiConfig(BaseModel):
         embedding_provider = os.environ.get('EMBEDDING_PROVIDER', 'cloud').lower()
         embedding_base_url = os.environ.get('EMBEDDING_BASE_URL')  # local override
         embedding_dim = int(os.environ.get('EMBEDDING_DIM', '1024'))
+        llm_provider = os.environ.get('LLM_PROVIDER', 'openai').lower()
+        anthropic_base_url = os.environ.get('ANTHROPIC_BASE_URL')  # LogiQ default below
 
         # Environment context check for password hardening
         # Use GRAPHITI_ENV if set, else treat as non-dev
@@ -149,6 +153,8 @@ class GraphitiConfig(BaseModel):
             embedding_provider=embedding_provider,
             embedding_base_url=embedding_base_url,
             embedding_dim=embedding_dim,
+            llm_provider=llm_provider,
+            anthropic_base_url=anthropic_base_url,
         )
 
 
@@ -245,17 +251,25 @@ async def initialize_graphiti(llm_client: Optional[LLMClient] = None, destroy_gr
     """
     global graphiti_client
 
-    # If no client is provided, create a default OpenAI client
+    # If no client is provided, create one based on LLM_PROVIDER (openai or anthropic)
     if not llm_client:
-        if config.openai_api_key:
-            llm_config = LLMConfig(api_key=config.openai_api_key)
+        if not config.openai_api_key:
+            raise ValueError('OPENAI_API_KEY must be set when not using a custom LLM client')
+        llm_config = LLMConfig(api_key=config.openai_api_key)
+        if config.model_name:
+            llm_config.model = config.model_name
+        if config.llm_provider == 'anthropic':
+            from graphiti_core.llm_client.anthropic_client import AnthropicClient
+            from anthropic import AsyncAnthropic
+            base_url = config.anthropic_base_url or 'https://logiq-llm-gw.logitech.io/anthropic'
+            anth = AsyncAnthropic(api_key=config.openai_api_key, base_url=base_url, max_retries=1)
+            llm_client = AnthropicClient(config=llm_config, client=anth)
+            logger.info(f'LLM provider: anthropic model={config.model_name} url={base_url}')
+        else:
             if config.openai_base_url:
                 llm_config.base_url = config.openai_base_url
-            if config.model_name:
-                llm_config.model = config.model_name
             llm_client = OpenAIClient(config=llm_config)
-        else:
-            raise ValueError('OPENAI_API_KEY must be set when not using a custom LLM client')
+            logger.info(f'LLM provider: openai model={config.model_name} url={config.openai_base_url}')
 
     if not config.neo4j_uri or not config.neo4j_user or not config.neo4j_password:
         raise ValueError('NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD must be set')
@@ -672,6 +686,82 @@ async def search_facts(
         return {'error': f'Error searching facts: {error_msg}'}
 
 
+# ── Search-quality helpers (mirror of benchmark.py) ──────────────────────────
+# Toggle via env. Default OFF — see benchmark.py header comment for measured impact.
+# Tested 2026-04-21: rerank via LogiQ gpt-4o-mini caused -6.8pts on benchmark
+# (latency 100→0, keyword 100→84) due to UUID leak + LogiQ slow prompt latency.
+# Code retained for opt-in with local LLM rerank backend.
+
+USE_QUERY_EXPANSION = os.environ.get('SEARCH_QUERY_EXPANSION', '0') == '1'
+USE_LLM_RERANK = os.environ.get('SEARCH_LLM_RERANK', '0') == '1'
+
+_QUERY_EXPANSION_CACHE: dict[str, list[str]] = {}
+
+
+async def _expand_query(query: str, llm_client, n_variants: int = 2, timeout: float = 8.0) -> list[str]:
+    """Generate paraphrased query variants. Returns [original, v1, v2, ...]."""
+    if query in _QUERY_EXPANSION_CACHE:
+        return _QUERY_EXPANSION_CACHE[query]
+    prompt = (
+        f'Paraphrase this technical search query in {n_variants} different ways. '
+        f'Use synonyms and alternative terminology while preserving meaning. '
+        f'Return JSON only: {{"variants": ["...", "..."]}}.\n\nQuery: "{query}"'
+    )
+    variants = [query]
+    try:
+        from graphiti_core.prompts.models import Message
+        resp = await asyncio.wait_for(
+            llm_client.generate_response(messages=[Message(role='user', content=prompt)]),
+            timeout=timeout,
+        )
+        parsed = resp if isinstance(resp, dict) else json.loads(resp)
+        for v in (parsed.get('variants') or [])[:n_variants]:
+            if isinstance(v, str) and v.strip() and v.strip() != query:
+                variants.append(v.strip())
+    except Exception as e:
+        logger.debug(f'_expand_query failed ({type(e).__name__}: {e}); using original only')
+    _QUERY_EXPANSION_CACHE[query] = variants
+    return variants
+
+
+async def _llm_rerank(
+    query: str,
+    candidates: list[tuple[str, str]],
+    llm_client,
+    timeout: float = 12.0,
+) -> list[int]:
+    """Return reranked indices into candidates list. Empty list = use original order."""
+    if len(candidates) < 2:
+        return list(range(len(candidates)))
+    items_str = '\n'.join(f'{i}. {(text or "")[:250]}' for i, (_, text) in enumerate(candidates))
+    prompt = (
+        f'Rank these {len(candidates)} search results by relevance to query "{query}". '
+        f'Return JSON only: {{"order": [<index>, <index>, ...]}} listing all indices in best-first order.\n\n'
+        f'Results:\n{items_str}'
+    )
+    try:
+        from graphiti_core.prompts.models import Message
+        resp = await asyncio.wait_for(
+            llm_client.generate_response(messages=[Message(role='user', content=prompt)]),
+            timeout=timeout,
+        )
+        parsed = resp if isinstance(resp, dict) else json.loads(resp)
+        order = parsed.get('order', [])
+        seen = set()
+        out = []
+        for idx in order:
+            if isinstance(idx, int) and 0 <= idx < len(candidates) and idx not in seen:
+                out.append(idx)
+                seen.add(idx)
+        for i in range(len(candidates)):
+            if i not in seen:
+                out.append(i)
+        return out
+    except Exception as e:
+        logger.warning(f'_llm_rerank failed ({type(e).__name__}: {e}); using original order')
+        return list(range(len(candidates)))
+
+
 @mcp.tool()
 async def memory_search(
     query: str,
@@ -682,6 +772,12 @@ async def memory_search(
 
     Returns facts (relationship edges), entity summaries, and relevant episodes
     combined via Reciprocal Rank Fusion. Use this as the primary memory recall tool.
+
+    Pipeline (when env-enabled):
+      1. expand query → variants via cheap LLM
+      2. parallel hybrid search across variants, merge candidates by uuid
+      3. negation rerank
+      4. LLM rerank top combined candidates
 
     Args:
         query: Natural language search query
@@ -700,15 +796,38 @@ async def memory_search(
         )
 
         search_config = COMBINED_HYBRID_SEARCH_RRF.model_copy(deep=True)
-        search_config.limit = num_results
+        # Widen retrieval so rerank has more candidates
+        search_config.limit = max(num_results * 2, 10)
 
-        # Over-fetch to compensate for post-filter losses
-        search_config.limit = num_results * 2
-        results = await client.search_(
-            query=query,
-            config=search_config,
-            group_ids=effective_group_ids,
-        )
+        # Step 1: query expansion
+        llm_for_aux = getattr(client, 'llm_client', None)
+        if USE_QUERY_EXPANSION and llm_for_aux is not None:
+            variants = await _expand_query(query, llm_for_aux)
+        else:
+            variants = [query]
+
+        # Step 2: parallel searches across variants, merge nodes/edges/episodes by uuid
+        search_results = await asyncio.gather(*[
+            client.search_(query=v, config=search_config, group_ids=effective_group_ids)
+            for v in variants
+        ])
+        seen_n, seen_e, seen_ep = set(), set(), set()
+        merged_nodes, merged_edges, merged_eps = [], [], []
+        for res in search_results:
+            for n in (res.nodes or []):
+                if n.uuid and n.uuid not in seen_n:
+                    seen_n.add(n.uuid); merged_nodes.append(n)
+            for e in (res.edges or []):
+                if e.uuid and e.uuid not in seen_e:
+                    seen_e.add(e.uuid); merged_edges.append(e)
+            for ep in (res.episodes or []):
+                if ep.uuid and ep.uuid not in seen_ep:
+                    seen_ep.add(ep.uuid); merged_eps.append(ep)
+
+        results = search_results[0]
+        results.nodes = merged_nodes
+        results.edges = merged_edges
+        results.episodes = merged_eps
 
         # Filter soft-deleted entities + edges. Graphiti's search_() does NOT apply
         # the deleted=true filter natively, so memory_forget(mode='soft') has no
@@ -759,6 +878,58 @@ async def memory_search(
         live_episodes = _rerank(live_episodes, lambda e: e.content or '')
         live_nodes = _rerank(live_nodes, lambda n: (n.summary or '') + ' ' + (n.name or ''))
         live_edges = _rerank(live_edges, lambda e: e.fact or '')
+
+        # Step 4.5: compute top-1 cosine score on episodes — used as rerank gate.
+        # Skips expensive LLM rerank when query is "easy" (high cosine match).
+        rerank_threshold = float(os.environ.get('SEARCH_RERANK_THRESHOLD', '0.6'))
+        top_cosine = 1.0  # default high so rerank skipped if computation fails
+        try:
+            qvec = await client.embedder.create(query)
+            cypher_groups = effective_group_ids if effective_group_ids else None
+            params = {'qv': qvec}
+            where_g = ''
+            if cypher_groups:
+                where_g = 'AND e.group_id IN $g '
+                params['g'] = cypher_groups
+            top_q = await client.driver.client.execute_query(
+                f'MATCH (e:Episodic) WHERE e.embedding IS NOT NULL {where_g}'
+                'WITH e, vector.similarity.cosine(e.embedding, $qv) AS score '
+                'WHERE score IS NOT NULL '
+                'RETURN score ORDER BY score DESC LIMIT 1',
+                parameters_=params,
+            )
+            if top_q.records:
+                top_cosine = float(top_q.records[0]['score'] or 0.0)
+        except Exception as _e:
+            logger.debug(f'top_cosine probe failed ({_e}); rerank will run')
+            top_cosine = 0.0  # force rerank if probe broken
+
+        # Step 5: conditional LLM rerank — only when top cosine below threshold
+        if USE_LLM_RERANK and llm_for_aux is not None and top_cosine < rerank_threshold:
+            cand_meta: list[tuple[str, str, int]] = []  # (text, kind, original_index)
+            for i, ep in enumerate(live_episodes[:4]):
+                cand_meta.append(((ep.content or ep.name or '')[:500], 'ep', i))
+            for i, e in enumerate(live_edges[:4]):
+                cand_meta.append((e.fact or '', 'ed', i))
+            for i, n in enumerate(live_nodes[:4]):
+                cand_meta.append((((n.name or '') + ' — ' + (n.summary or '')).strip(' —'), 'nd', i))
+            cand_pairs = [(f'{kind}{i}', text) for text, kind, i in cand_meta]
+            if len(cand_pairs) >= 2:
+                order = await _llm_rerank(query, cand_pairs, llm_for_aux)
+                # Reorder each list by the global rank
+                ep_rank = {i: rank for rank, (text, kind, i) in
+                           enumerate([cand_meta[idx] for idx in order]) if kind == 'ep'}
+                ed_rank = {i: rank for rank, (text, kind, i) in
+                           enumerate([cand_meta[idx] for idx in order]) if kind == 'ed'}
+                nd_rank = {i: rank for rank, (text, kind, i) in
+                           enumerate([cand_meta[idx] for idx in order]) if kind == 'nd'}
+                # Stable-sort each list: items in rank table first by rank, others keep original order
+                live_episodes = sorted(live_episodes, key=lambda x:
+                    (0, ep_rank[live_episodes.index(x)]) if live_episodes.index(x) in ep_rank else (1, live_episodes.index(x)))
+                live_edges = sorted(live_edges, key=lambda x:
+                    (0, ed_rank[live_edges.index(x)]) if live_edges.index(x) in ed_rank else (1, live_edges.index(x)))
+                live_nodes = sorted(live_nodes, key=lambda x:
+                    (0, nd_rank[live_nodes.index(x)]) if live_nodes.index(x) in nd_rank else (1, live_nodes.index(x)))
 
         facts = [
             {'fact': e.fact, 'relation': e.name, 'valid_at': e.valid_at.isoformat() if e.valid_at else None}
