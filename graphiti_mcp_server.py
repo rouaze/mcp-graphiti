@@ -389,11 +389,15 @@ async def add_episode(
     source_description: str = '',
     uuid: Optional[str] = None,
     entity_subset: Optional[list[str]] = None,
+    wait_for_completion: bool = True,
 ) -> Union[SuccessResponse, ErrorResponse]:
-    """(Revised Input) Add an episode to the Graphiti knowledge graph.
+    """Add an episode to the Graphiti knowledge graph.
 
-    Processes the episode addition asynchronously in the background.
-    Episodes for the same group_id are processed sequentially.
+    By default this is **synchronous and durable**: the call only returns once
+    the episode has been written to Neo4j (or fails with a real error). Each call
+    takes ~25-45s due to LLM extraction. Pass `wait_for_completion=False` for
+    legacy fire-and-forget queueing — note that queued episodes are RAM-only and
+    will be lost if the MCP server restarts.
 
     Args:
         name (str): Name of the episode
@@ -406,6 +410,9 @@ async def add_episode(
         source_description (str, optional): Description of the source.
         uuid (str, optional): Optional UUID for the episode.
         entity_subset (list[str], optional): Optional list of entity names to use.
+        wait_for_completion (bool, optional): If True (default), block until the
+            episode is durably written and return real success/failure. If False,
+            queue in-memory and return immediately — fast but lossy on restart.
     """
     # ---> Logging <---
     logger.debug(f"Entered add_episode for '{name}' with format '{format}'")
@@ -505,7 +512,32 @@ async def add_episode(
                 )
                 # Optionally, you could implement a way to notify the client of background errors
 
-        # --- ASYNC QUEUEING LOGIC (Restored) ---
+        # --- SYNC PATH (default, durable) ---
+        if wait_for_completion:
+            logger.debug(f"wait_for_completion=True — running process_episode inline for '{name}'")
+            try:
+                await process_episode()
+            except Exception as e:
+                # process_episode catches its own exceptions and logs them, but if a
+                # bare exception escapes (rare) we still want to surface it.
+                error_msg = str(e)
+                logger.error(f"Synchronous add_episode failed for '{name}': {error_msg}")
+                return {'error': f"Episode '{name}' failed: {error_msg}"}
+            # Verify the write actually landed in Neo4j (process_episode swallows
+            # ValidationError + generic Exception and only logs them).
+            try:
+                verify = await client.driver.client.execute_query(
+                    'MATCH (e:Episodic) WHERE e.name = $name AND e.group_id = $g '
+                    'RETURN e.uuid AS uuid LIMIT 1',
+                    parameters_={'name': name, 'g': group_id_str},
+                )
+                if not verify.records:
+                    return {'error': f"Episode '{name}' did not write to graph (extraction failed silently — check server logs for ValidationError or LLM error)"}
+                return {'message': f"Episode '{name}' added (durable, sync). uuid={verify.records[0]['uuid']}"}
+            except Exception as e:
+                return {'error': f"Episode '{name}' write verification failed: {e}"}
+
+        # --- ASYNC QUEUEING LOGIC (opt-in via wait_for_completion=False) ---
         logger.debug(f"Checking/Initializing queue for group_id: {group_id_str}")
         if group_id_str not in episode_queues:
             episode_queues[group_id_str] = asyncio.Queue()
@@ -519,7 +551,7 @@ async def add_episode(
 
         logger.debug(f"Returning immediate 'queued' response for episode '{name}'")
         return {
-            'message': f"Episode '{name}' queued for processing (position: {episode_queues[group_id_str].qsize()})"
+            'message': f"Episode '{name}' queued (position {episode_queues[group_id_str].qsize()}). WARNING: in-memory queue, lost on server restart. Verify with memory_health."
         }
         # --- END ASYNC QUEUEING LOGIC ---
 
