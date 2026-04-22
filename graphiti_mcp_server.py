@@ -110,6 +110,7 @@ class GraphitiConfig(BaseModel):
     embedding_dim: int = 1024           # 3072 for text-embedding-3-large, 768 for nomic-embed-text
     llm_provider: str = 'openai'        # 'openai' (LogiQ /openai/v1) or 'anthropic' (LogiQ /anthropic/v1)
     anthropic_base_url: Optional[str] = None  # override Anthropic endpoint
+    small_model_name: Optional[str] = None  # override for ModelSize.small calls (defaults to model_name on LogiQ)
     group_id: Optional[str] = None
     use_custom_entities: bool = False
     # entity_subset: Optional[list[str]] = None # REMOVED: This is now controlled by loading mechanism via --entities arg
@@ -129,6 +130,7 @@ class GraphitiConfig(BaseModel):
         embedding_dim = int(os.environ.get('EMBEDDING_DIM', '1024'))
         llm_provider = os.environ.get('LLM_PROVIDER', 'openai').lower()
         anthropic_base_url = os.environ.get('ANTHROPIC_BASE_URL')  # LogiQ default below
+        small_model_name = os.environ.get('SMALL_MODEL_NAME') or model_name  # LogiQ has no nano variant; reuse main model
 
         # Environment context check for password hardening
         # Use GRAPHITI_ENV if set, else treat as non-dev
@@ -155,6 +157,7 @@ class GraphitiConfig(BaseModel):
             embedding_dim=embedding_dim,
             llm_provider=llm_provider,
             anthropic_base_url=anthropic_base_url,
+            small_model_name=small_model_name,
         )
 
 
@@ -258,6 +261,10 @@ async def initialize_graphiti(llm_client: Optional[LLMClient] = None, destroy_gr
         llm_config = LLMConfig(api_key=config.openai_api_key)
         if config.model_name:
             llm_config.model = config.model_name
+        # Set small_model — graphiti's default is gpt-4.1-nano which LogiQ rejects.
+        # Reuse the main model name unless explicitly overridden via env.
+        if config.small_model_name:
+            llm_config.small_model = config.small_model_name
         if config.llm_provider == 'anthropic':
             from graphiti_core.llm_client.anthropic_client import AnthropicClient
             from anthropic import AsyncAnthropic
@@ -2045,24 +2052,32 @@ async def get_status() -> StatusResponse:
         }
 
 
-def create_llm_client(api_key: Optional[str] = None, model: Optional[str] = None) -> LLMClient:
+def create_llm_client(
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    small_model: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> LLMClient:
     """Create an OpenAI LLM client.
 
     Args:
         api_key: API key for the OpenAI service
         model: Model name to use
+        small_model: Model name for small/simple prompts (defaults to main model
+            since LogiQ has no nano variant and rejects graphiti's gpt-4.1-nano default)
+        base_url: Override OpenAI base URL (e.g. LogiQ gateway)
 
     Returns:
         An instance of the OpenAI LLM client
     """
-    # Create config with provided API key and model
     llm_config = LLMConfig(api_key=api_key)
-
-    # Set model if provided
     if model:
         llm_config.model = model
-
-    # Create and return the client
+    # Reuse main model for small calls if no explicit override — prevents falling
+    # back to graphiti's gpt-4.1-nano default which LogiQ rejects with HTTP 400
+    llm_config.small_model = small_model or model
+    if base_url:
+        llm_config.base_url = base_url
     return OpenAIClient(config=llm_config)
 
 
@@ -2191,12 +2206,22 @@ async def initialize_server() -> MCPConfig:
 
     # Create OpenAI client if model is specified or if OPENAI_API_KEY is available
     if args.model or config.openai_api_key:
-        # Override model from command line if specified
+        # Precedence: --model CLI flag > MODEL_NAME env (already in config) > DEFAULT_LLM_MODEL.
+        # Bug pre-2026-04-22: this line unconditionally overwrote config.model_name even when
+        # MODEL_NAME was set via env, causing requests to fall back to DEFAULT_LLM_MODEL.
+        if args.model:
+            config.model_name = args.model
+        elif not config.model_name:
+            config.model_name = DEFAULT_LLM_MODEL
 
-        config.model_name = args.model or DEFAULT_LLM_MODEL
-
-        # Create the OpenAI client
-        llm_client = create_llm_client(api_key=config.openai_api_key, model=config.model_name)
+        # Create the OpenAI client. Pass base_url + small_model so requests hit
+        # the right gateway and don't fall back to graphiti's nano default.
+        llm_client = create_llm_client(
+            api_key=config.openai_api_key,
+            model=config.model_name,
+            small_model=config.small_model_name or config.model_name,
+            base_url=config.openai_base_url,
+        )
 
     # Initialize Graphiti with the specified LLM client
     await initialize_graphiti(llm_client, destroy_graph=args.destroy_graph)
