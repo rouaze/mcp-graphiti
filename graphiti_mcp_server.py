@@ -483,8 +483,16 @@ async def add_episode(
                 )
                 logger.info(f"Episode '{name}' added successfully to graph")
 
-                logger.info(f"Building communities after episode '{name}'")
-                await client.build_communities()
+                # Community building moved to sleep.py phase_communities (nightly).
+                # Per-episode community detection added 10-30s of LLM calls per write
+                # for a layer none of the MCP search tools currently use. Building
+                # nightly on the full graph also gives the algorithm a chance to
+                # converge — repeated incremental runs were producing 0 communities.
+                # Set BUILD_COMMUNITIES_PER_EPISODE=1 to restore old behavior if a
+                # community-aware search recipe lands later.
+                if os.environ.get('BUILD_COMMUNITIES_PER_EPISODE') == '1':
+                    logger.info(f"Building communities after episode '{name}' (per-episode mode)")
+                    await client.build_communities()
 
                 logger.info(f"[BG Task - {group_id_str}] Successfully processed episode '{name}'")
             except ValidationError as ve:
