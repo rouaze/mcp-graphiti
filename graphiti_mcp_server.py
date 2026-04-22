@@ -350,6 +350,32 @@ episode_queues: dict[str, asyncio.Queue] = {}
 # Dictionary to track if a worker is running for each group_id
 queue_workers: dict[str, bool] = {}
 
+# Coarse in-flight tracker for memory_health visibility.
+# Each in-flight add_episode registers an entry on start, removes on exit.
+# Surfaced via memory_health so callers can tell "still working" from "stuck".
+# op_id -> {episode_name, group_id, stage, started_at_iso, started_monotonic}
+IN_FLIGHT_OPERATIONS: dict[str, dict] = {}
+
+
+def _register_in_flight(op_id: str, episode_name: str, group_id: str, stage: str = 'processing') -> None:
+    import time as _t
+    IN_FLIGHT_OPERATIONS[op_id] = {
+        'episode_name': episode_name,
+        'group_id': group_id,
+        'stage': stage,
+        'started_at': datetime.now(timezone.utc).isoformat(),
+        'started_monotonic': _t.monotonic(),
+    }
+
+
+def _update_in_flight_stage(op_id: str, stage: str) -> None:
+    if op_id in IN_FLIGHT_OPERATIONS:
+        IN_FLIGHT_OPERATIONS[op_id]['stage'] = stage
+
+
+def _clear_in_flight(op_id: str) -> None:
+    IN_FLIGHT_OPERATIONS.pop(op_id, None)
+
 
 async def process_episode_queue(group_id: str):
     """Process episodes for a specific group_id sequentially.
@@ -518,6 +544,12 @@ async def add_episode(
         # --- SYNC PATH (default, durable, with 429 retry) ---
         if wait_for_completion:
             logger.debug(f"wait_for_completion=True — running process_episode inline for '{name}'")
+            # Register in-flight for memory_health visibility. Stages are coarse:
+            # 'extracting' (the heavy graphiti add_episode call) → 'verifying' (post-write Cypher probe).
+            # Local import — `uuid` module is shadowed by the function's `uuid` parameter.
+            import uuid as _uuid_mod
+            op_id = _uuid_mod.uuid4().hex[:8]
+            _register_in_flight(op_id, name, group_id_str, stage='extracting')
 
             # Imports for the exception mapper + retry classifier.
             from graphiti_core.llm_client.errors import (
@@ -571,6 +603,7 @@ async def add_episode(
                     break
 
             if terminal_exception is not None:
+                _clear_in_flight(op_id)
                 e = terminal_exception
                 # Map specific exception types to actionable error messages so the
                 # caller knows whether to retry, fix env, restart Ollama, etc.
@@ -623,6 +656,7 @@ async def add_episode(
                 return {'error': msg}
             # Verify the write actually landed in Neo4j (defense-in-depth — even if
             # process_episode returned without raising, confirm the row exists).
+            _update_in_flight_stage(op_id, 'verifying')
             try:
                 verify = await client.driver.client.execute_query(
                     'MATCH (e:Episodic) WHERE e.name = $name AND e.group_id = $g '
@@ -630,9 +664,12 @@ async def add_episode(
                     parameters_={'name': name, 'g': group_id_str},
                 )
                 if not verify.records:
+                    _clear_in_flight(op_id)
                     return {'error': f"Episode '{name}' did not write to graph despite no exception — check server logs for [BG Task - {group_id_str}] entries"}
+                _clear_in_flight(op_id)
                 return {'message': f"Episode '{name}' added (durable, sync). uuid={verify.records[0]['uuid']}"}
             except Exception as e:
+                _clear_in_flight(op_id)
                 return {'error': f"Episode '{name}' write verification failed: {e}"}
 
         # --- ASYNC QUEUEING LOGIC (opt-in via wait_for_completion=False) ---
@@ -1313,15 +1350,83 @@ async def memory_entity_query(
 
 @mcp.tool()
 async def memory_health() -> dict:
-    """Health check for the memory system. Returns graph stats and service status."""
+    """Health check for the memory system. Returns:
+
+    - `in_flight`: list of currently-running add_episode operations (coarse stage,
+      age in seconds). Use this to tell "still working" from "stuck" — sync writes
+      legitimately take 25-60s. If age > 120s the call may be hung.
+    - `graph`: total node/edge counts.
+    - `groups`: per-group_id node breakdown so you can see project isolation.
+    - `services`: status of each upstream the memory system depends on
+      (Neo4j, Ollama embedder, LLM gateway).
+    - `last_sleep`: most recent SleepDigest summary (date + counts).
+    - `last_episode`: timestamp of the most recently added episode.
+    - `query_latency_ms`: how long this health check itself took on Neo4j.
+    """
     import time
+    import datetime as _dt
     global graphiti_client
 
+    response: dict = {}
+
+    # In-flight operations — included even if Neo4j is down so callers can
+    # tell whether ongoing work is at risk.
+    now_mono = time.monotonic()
+    response['in_flight'] = [
+        {
+            'op_id': op_id,
+            'episode_name': info['episode_name'],
+            'group_id': info['group_id'],
+            'stage': info['stage'],
+            'started_at': info['started_at'],
+            'age_seconds': round(now_mono - info['started_monotonic'], 1),
+        }
+        for op_id, info in IN_FLIGHT_OPERATIONS.items()
+    ]
+
     if graphiti_client is None:
-        return {'neo4j': 'down', 'error': 'Graphiti client not initialized'}
+        response['services'] = {'neo4j': 'unknown', 'ollama': 'unknown', 'llm_gateway': 'unknown'}
+        response['error'] = 'Graphiti client not initialized'
+        return response
+
+    client = cast(Graphiti, graphiti_client)
+
+    # Service probes — kept short so memory_health stays cheap.
+    services: dict = {}
+
+    # Neo4j: piggyback on the main query block below; assume up unless that throws
+    services['neo4j'] = 'unknown'
+
+    # Ollama: HTTP probe to the configured embedder endpoint (only when local)
+    if config.embedding_provider == 'local':
+        ollama_url = (config.embedding_base_url or 'http://localhost:11434/v1').rstrip('/v1')
+        try:
+            import httpx as _httpx
+            async with _httpx.AsyncClient(timeout=2.0) as _cli:
+                r = await _cli.get(f"{ollama_url}/api/tags")
+                if r.status_code == 200:
+                    models = [m.get('name') for m in r.json().get('models', [])]
+                    services['ollama'] = {
+                        'status': 'up',
+                        'url': ollama_url,
+                        'embedding_model_loaded': config.embedding_model in models,
+                        'available_models': len(models),
+                    }
+                else:
+                    services['ollama'] = {'status': 'error', 'http_status': r.status_code, 'url': ollama_url}
+        except Exception as _e:
+            services['ollama'] = {'status': 'down', 'error': str(_e)[:100], 'url': ollama_url}
+    else:
+        services['ollama'] = {'status': 'not-applicable', 'note': 'EMBEDDING_PROVIDER != local'}
+
+    # LLM gateway: don't actually call it (too expensive). Just report config.
+    services['llm_gateway'] = {
+        'provider': config.llm_provider,
+        'model': config.model_name,
+        'base_url': config.openai_base_url if config.llm_provider == 'openai' else config.anthropic_base_url,
+    }
 
     try:
-        client = cast(Graphiti, graphiti_client)
         t0 = time.monotonic()
         result = await client.driver.client.execute_query(
             """
@@ -1343,6 +1448,23 @@ async def memory_health() -> dict:
         else:
             graph = {'episodes': 0, 'entities': 0, 'edges': 0}
 
+        # Per-group breakdown (entities + episodes). Helps diagnose whether
+        # writes are landing in the expected group_id.
+        groups_q = await client.driver.client.execute_query(
+            """
+            MATCH (n) WHERE n.group_id IS NOT NULL
+            RETURN n.group_id AS group_id, labels(n)[0] AS label, count(n) AS cnt
+            ORDER BY group_id, label
+            """,
+            parameters_={},
+        )
+        groups: dict[str, dict[str, int]] = {}
+        for rec in groups_q.records:
+            g = rec['group_id']
+            if g not in groups:
+                groups[g] = {}
+            groups[g][rec['label']] = rec['cnt']
+
         # Last episode timestamp
         last_ep = await client.driver.client.execute_query(
             "MATCH (n:Episodic) RETURN n.created_at AS ts ORDER BY n.created_at DESC LIMIT 1",
@@ -1354,14 +1476,48 @@ async def memory_health() -> dict:
             else None
         )
 
-        return {
-            'neo4j': 'up',
+        # Last SleepDigest (written by sleep.py phase_digest)
+        sleep_q = await client.driver.client.execute_query(
+            """
+            MATCH (d:SleepDigest)
+            RETURN d.date AS date, d.summary AS summary, d.entities AS entities,
+                   d.episodes AS episodes, d.edges AS edges, d.archived AS archived,
+                   d.updated_at AS updated_at
+            ORDER BY d.updated_at DESC LIMIT 1
+            """,
+            parameters_={},
+        )
+        last_sleep: Optional[dict] = None
+        if sleep_q.records:
+            sr = sleep_q.records[0]
+            last_sleep = {
+                'date': sr['date'],
+                'summary': sr['summary'],
+                'entities': sr['entities'],
+                'episodes': sr['episodes'],
+                'edges': sr['edges'],
+                'archived': sr['archived'],
+                'updated_at': sr['updated_at'].isoformat() if sr['updated_at'] else None,
+            }
+
+        services['neo4j'] = {'status': 'up', 'query_latency_ms': latency_ms}
+
+        response.update({
             'graph': graph,
+            'groups': groups,
             'last_episode': last_episode,
+            'last_sleep': last_sleep,
+            'services': services,
             'query_latency_ms': latency_ms,
-        }
+        })
+        return response
     except Exception as e:
-        return {'neo4j': 'error', 'error': str(e)}
+        services['neo4j'] = {'status': 'error', 'error': str(e)[:200]}
+        response.update({
+            'services': services,
+            'error': str(e),
+        })
+        return response
 
 
 @mcp.tool()
