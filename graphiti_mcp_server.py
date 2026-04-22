@@ -507,37 +507,70 @@ async def add_episode(
                 if raise_on_error:
                     raise
 
-        # --- SYNC PATH (default, durable) ---
+        # --- SYNC PATH (default, durable, with 429 retry) ---
         if wait_for_completion:
             logger.debug(f"wait_for_completion=True — running process_episode inline for '{name}'")
+
+            # Imports for the exception mapper + retry classifier.
+            from graphiti_core.llm_client.errors import (
+                RateLimitError as GraphitiRateLimitError,
+                RefusalError,
+                EmptyResponseError,
+            )
             try:
-                await process_episode(raise_on_error=True)
-            except Exception as e:
+                from openai import (
+                    RateLimitError as OpenAIRateLimitError,
+                    AuthenticationError as OpenAIAuthError,
+                    APIConnectionError,
+                    APITimeoutError,
+                    BadRequestError,
+                    PermissionDeniedError,
+                )
+            except ImportError:
+                OpenAIRateLimitError = OpenAIAuthError = APIConnectionError = None
+                APITimeoutError = BadRequestError = PermissionDeniedError = None
+
+            def _is_rate_limit(exc: Exception) -> bool:
+                if isinstance(exc, GraphitiRateLimitError):
+                    return True
+                if OpenAIRateLimitError is not None and isinstance(exc, OpenAIRateLimitError):
+                    return True
+                return False
+
+            # Retry rate-limit errors with exponential backoff. graphiti-core
+            # explicitly does NOT retry RateLimitError (see openai_generic_client.py:173).
+            # Cap at 3 retries (~3.5 min total wait) so MCP tool calls don't hang.
+            max_rate_limit_retries = int(os.environ.get('ADD_EPISODE_RATE_LIMIT_RETRIES', '3'))
+            backoff_schedule = [30, 60, 120]
+            attempt = 0
+            terminal_exception: Optional[Exception] = None
+            while True:
+                try:
+                    await process_episode(raise_on_error=True)
+                    terminal_exception = None
+                    break
+                except Exception as e:
+                    if _is_rate_limit(e) and attempt < max_rate_limit_retries:
+                        wait_s = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                        logger.warning(
+                            f"Rate limit hit on '{name}' (attempt {attempt + 1}/{max_rate_limit_retries + 1}). "
+                            f"Sleeping {wait_s}s then retrying. Underlying: {e}"
+                        )
+                        await asyncio.sleep(wait_s)
+                        attempt += 1
+                        continue
+                    terminal_exception = e
+                    break
+
+            if terminal_exception is not None:
+                e = terminal_exception
                 # Map specific exception types to actionable error messages so the
                 # caller knows whether to retry, fix env, restart Ollama, etc.
-                from graphiti_core.llm_client.errors import (
-                    RateLimitError as GraphitiRateLimitError,
-                    RefusalError,
-                    EmptyResponseError,
-                )
-                try:
-                    from openai import (
-                        RateLimitError as OpenAIRateLimitError,
-                        AuthenticationError as OpenAIAuthError,
-                        APIConnectionError,
-                        APITimeoutError,
-                        BadRequestError,
-                        PermissionDeniedError,
-                    )
-                except ImportError:
-                    OpenAIRateLimitError = OpenAIAuthError = APIConnectionError = None
-                    APITimeoutError = BadRequestError = PermissionDeniedError = None
-
-                if isinstance(e, (GraphitiRateLimitError,)) or (OpenAIRateLimitError and isinstance(e, OpenAIRateLimitError)):
+                if _is_rate_limit(e):
                     msg = (
-                        f"LLM rate limit hit. Check LogiQ dashboard or wait ~60s. "
-                        f"If your dashboard shows no limit, check OPENAI_BASE_URL "
-                        f"({os.environ.get('OPENAI_BASE_URL', '<unset>')}) is correct. "
+                        f"LLM rate limit persisted across {attempt} retry attempts (~{sum(backoff_schedule[:attempt])}s wait). "
+                        f"Check LogiQ dashboard for actual quota state. "
+                        f"If dashboard is clear, check OPENAI_BASE_URL ({os.environ.get('OPENAI_BASE_URL', '<unset>')}) is correct. "
                         f"Underlying error: {e}"
                     )
                 elif OpenAIAuthError and isinstance(e, OpenAIAuthError):
