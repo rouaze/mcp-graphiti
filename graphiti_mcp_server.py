@@ -2159,6 +2159,89 @@ async def memory_rename_group(
 
 
 @mcp.tool()
+async def memory_update_source_ref(
+    old_prefix: str,
+    new_prefix: str,
+    dry_run: bool = False,
+) -> dict:
+    """Bulk-update Episodic.source_ref when files move on disk.
+
+    Replaces the leading `old_prefix` of every Episodic.source_ref with `new_prefix`.
+    Designed for vault-restructure events (cleanup-vault skill, manual reorgs) where
+    many episodes share the same path root and only the prefix has changed.
+
+    Args:
+        old_prefix: existing source_ref prefix to match (e.g. `file:///Users/x/Desktop/Malacca/Ziti/`).
+        new_prefix: replacement prefix (e.g. `file:///Users/x/Desktop/Malacca/General/`).
+        dry_run: if True, count matching episodes and return without modifying.
+
+    Returns counts + sample of affected source_refs. Idempotent: re-running after a
+    successful migration matches zero episodes (since prefix already replaced).
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    if not old_prefix or not new_prefix:
+        return {'error': 'old_prefix and new_prefix are both required and non-empty'}
+    if old_prefix == new_prefix:
+        return {'error': 'old_prefix and new_prefix are identical — nothing to do'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+
+        # Pre-flight: count + sample matching episodes
+        match_q = await client.driver.client.execute_query(
+            'MATCH (e:Episodic) WHERE e.source_ref STARTS WITH $old '
+            'RETURN count(e) AS cnt, collect(e.source_ref)[..5] AS sample',
+            parameters_={'old': old_prefix},
+        )
+        n_match = match_q.records[0]['cnt'] if match_q.records else 0
+        sample = match_q.records[0]['sample'] if match_q.records else []
+
+        if n_match == 0:
+            return {
+                'matched': 0,
+                'old_prefix': old_prefix,
+                'new_prefix': new_prefix,
+                'message': f'No episodes found with source_ref starting with "{old_prefix}". Nothing to update.',
+            }
+
+        result: dict = {
+            'old_prefix': old_prefix,
+            'new_prefix': new_prefix,
+            'matched': n_match,
+            'sample_old_refs': sample,
+        }
+
+        if dry_run:
+            result['dry_run'] = True
+            result['message'] = f'DRY RUN. Would rewrite source_ref on {n_match} episode(s).'
+            return result
+
+        # Execute bulk rewrite
+        update_q = await client.driver.client.execute_query(
+            'MATCH (e:Episodic) WHERE e.source_ref STARTS WITH $old '
+            'WITH e, $new + substring(e.source_ref, size($old)) AS new_ref '
+            'SET e.source_ref = new_ref '
+            'RETURN count(e) AS cnt, collect(new_ref)[..5] AS sample',
+            parameters_={'old': old_prefix, 'new': new_prefix},
+        )
+        n_updated = update_q.records[0]['cnt'] if update_q.records else 0
+        new_sample = update_q.records[0]['sample'] if update_q.records else []
+
+        result['dry_run'] = False
+        result['updated'] = n_updated
+        result['sample_new_refs'] = new_sample
+        result['message'] = f'Rewrote source_ref on {n_updated} episode(s) from "{old_prefix}" to "{new_prefix}".'
+        return result
+    except Exception as e:
+        logger.error(f'Error in memory_update_source_ref: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
 async def delete_entity_edge(uuid: str) -> Union[SuccessResponse, ErrorResponse]:
     """Delete an entity edge from the Graphiti knowledge graph.
 
