@@ -423,6 +423,7 @@ async def add_episode(
     uuid: Optional[str] = None,
     entity_subset: Optional[list[str]] = None,
     wait_for_completion: bool = True,
+    source_ref: Optional[str] = None,
 ) -> Union[SuccessResponse, ErrorResponse]:
     """Add an episode to the Graphiti knowledge graph.
 
@@ -446,6 +447,11 @@ async def add_episode(
         wait_for_completion (bool, optional): If True (default), block until the
             episode is durably written and return real success/failure. If False,
             queue in-memory and return immediately — fast but lossy on restart.
+        source_ref (str, optional): Dereferenceable pointer to the origin of this
+            information. Stored on the episode node and surfaced in all search results.
+            Supported schemes: file:///path/to/file.md#L42, gdoc:DOC_ID, gsheet:SHEET_ID,
+            gmail:msg:MESSAGE_ID, gcal:event:EVENT_ID, url:https://example.com/page.
+            Use this so recalled facts can always be traced back to their source of truth.
     """
     # ---> Logging <---
     logger.debug(f"Entered add_episode for '{name}' with format '{format}'")
@@ -666,8 +672,18 @@ async def add_episode(
                 if not verify.records:
                     _clear_in_flight(op_id)
                     return {'error': f"Episode '{name}' did not write to graph despite no exception — check server logs for [BG Task - {group_id_str}] entries"}
+                ep_uuid = verify.records[0]['uuid']
+                # Store source_ref as a Neo4j property if provided
+                if source_ref:
+                    try:
+                        await client.driver.client.execute_query(
+                            'MATCH (e:Episodic {uuid: $uuid}) SET e.source_ref = $source_ref',
+                            parameters_={'uuid': ep_uuid, 'source_ref': source_ref},
+                        )
+                    except Exception as sr_err:
+                        logger.warning(f"source_ref write failed for '{name}': {sr_err}")
                 _clear_in_flight(op_id)
-                return {'message': f"Episode '{name}' added (durable, sync). uuid={verify.records[0]['uuid']}"}
+                return {'message': f"Episode '{name}' added (durable, sync). uuid={ep_uuid}"}
             except Exception as e:
                 _clear_in_flight(op_id)
                 return {'error': f"Episode '{name}' write verification failed: {e}"}
@@ -929,6 +945,21 @@ async def _llm_rerank(
         return list(range(len(candidates)))
 
 
+async def _fetch_source_refs(client: Graphiti, uuids: list[str]) -> dict[str, str]:
+    """Batch-fetch source_ref properties from Neo4j for the given episode UUIDs."""
+    if not uuids:
+        return {}
+    try:
+        result = await client.driver.client.execute_query(
+            'MATCH (e:Episodic) WHERE e.uuid IN $uuids AND e.source_ref IS NOT NULL '
+            'RETURN e.uuid AS uuid, e.source_ref AS source_ref',
+            parameters_={'uuids': uuids},
+        )
+        return {rec['uuid']: rec['source_ref'] for rec in result.records}
+    except Exception:
+        return {}
+
+
 @mcp.tool()
 async def memory_search(
     query: str,
@@ -1106,8 +1137,14 @@ async def memory_search(
             {'name': n.name, 'summary': n.summary, 'labels': n.labels}
             for n in live_nodes
         ]
+        ep_uuids = [ep.uuid for ep in live_episodes if ep.uuid]
+        source_refs = await _fetch_source_refs(client, ep_uuids)
         episodes = [
-            {'name': ep.name, 'content': (ep.content or '')[:300]}
+            {
+                'name': ep.name,
+                'content': (ep.content or '')[:300],
+                **({'source_ref': source_refs[ep.uuid]} if ep.uuid in source_refs else {}),
+            }
             for ep in live_episodes
         ]
 
@@ -2005,6 +2042,123 @@ async def memory_merge_contacts(
 
 
 @mcp.tool()
+async def memory_rename_group(
+    old_group_id: str,
+    new_group_id: str,
+    merge_if_exists: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    """Rename or merge a group_id across all nodes and edges in the graph.
+
+    Updates `group_id` property on every Entity, Episodic, Community, and SleepDigest node,
+    plus every RELATES_TO/MENTIONS/HAS_MEMBER edge that carries a group_id.
+
+    Args:
+        old_group_id: The existing group_id to migrate from.
+        new_group_id: The target group_id. If it already contains data, behavior depends on `merge_if_exists`.
+        merge_if_exists: If False (default) and `new_group_id` already exists in the graph,
+            the call is rejected. Set True to explicitly merge old_group_id INTO new_group_id.
+        dry_run: If True, only count what would be changed and return — no writes.
+
+    Returns counts per node label and edge type. Safe to re-run (idempotent once migrated).
+    """
+    global graphiti_client
+
+    if graphiti_client is None:
+        return {'error': 'Graphiti client not initialized'}
+
+    if not old_group_id or not new_group_id:
+        return {'error': 'old_group_id and new_group_id are both required and non-empty'}
+    if old_group_id == new_group_id:
+        return {'error': 'old_group_id and new_group_id are identical — nothing to do'}
+
+    try:
+        client = cast(Graphiti, graphiti_client)
+
+        # Pre-flight: count what's in old group
+        old_nodes_q = await client.driver.client.execute_query(
+            'MATCH (n) WHERE n.group_id = $g RETURN labels(n)[0] AS label, count(n) AS cnt',
+            parameters_={'g': old_group_id},
+        )
+        old_node_counts = {rec['label']: rec['cnt'] for rec in old_nodes_q.records}
+        old_total_nodes = sum(old_node_counts.values())
+
+        if old_total_nodes == 0:
+            return {'error': f'No nodes found with group_id="{old_group_id}". Nothing to migrate.'}
+
+        old_edges_q = await client.driver.client.execute_query(
+            'MATCH ()-[r]->() WHERE r.group_id = $g RETURN type(r) AS rel, count(r) AS cnt',
+            parameters_={'g': old_group_id},
+        )
+        old_edge_counts = {rec['rel']: rec['cnt'] for rec in old_edges_q.records}
+        old_total_edges = sum(old_edge_counts.values())
+
+        # Pre-flight: check if target already has data
+        existing_q = await client.driver.client.execute_query(
+            'MATCH (n) WHERE n.group_id = $g RETURN count(n) AS cnt',
+            parameters_={'g': new_group_id},
+        )
+        existing_target = existing_q.records[0]['cnt'] if existing_q.records else 0
+
+        if existing_target > 0 and not merge_if_exists:
+            return {
+                'error': (
+                    f'Target group_id "{new_group_id}" already contains {existing_target} nodes. '
+                    f'Set merge_if_exists=True to explicitly merge "{old_group_id}" into it.'
+                ),
+                'old_group_node_counts': old_node_counts,
+                'old_group_edge_counts': old_edge_counts,
+                'existing_target_nodes': existing_target,
+            }
+
+        result: dict = {
+            'old_group_id': old_group_id,
+            'new_group_id': new_group_id,
+            'merge': existing_target > 0,
+            'existing_target_nodes_before': existing_target,
+            'old_group_node_counts': old_node_counts,
+            'old_group_edge_counts': old_edge_counts,
+            'old_group_total_nodes': old_total_nodes,
+            'old_group_total_edges': old_total_edges,
+        }
+
+        if dry_run:
+            result['dry_run'] = True
+            result['message'] = (
+                f'DRY RUN. Would update group_id on {old_total_nodes} nodes + {old_total_edges} edges '
+                f'from "{old_group_id}" to "{new_group_id}".'
+            )
+            return result
+
+        # Execute: update nodes
+        nodes_updated = await client.driver.client.execute_query(
+            'MATCH (n) WHERE n.group_id = $old SET n.group_id = $new RETURN count(n) AS cnt',
+            parameters_={'old': old_group_id, 'new': new_group_id},
+        )
+        n_nodes = nodes_updated.records[0]['cnt'] if nodes_updated.records else 0
+
+        # Execute: update edges
+        edges_updated = await client.driver.client.execute_query(
+            'MATCH ()-[r]->() WHERE r.group_id = $old SET r.group_id = $new RETURN count(r) AS cnt',
+            parameters_={'old': old_group_id, 'new': new_group_id},
+        )
+        n_edges = edges_updated.records[0]['cnt'] if edges_updated.records else 0
+
+        result['dry_run'] = False
+        result['nodes_updated'] = n_nodes
+        result['edges_updated'] = n_edges
+        result['message'] = (
+            f'Migrated {n_nodes} nodes + {n_edges} edges from group_id "{old_group_id}" '
+            f'to "{new_group_id}".'
+            + (' (Merged into existing target.)' if existing_target > 0 else '')
+        )
+        return result
+    except Exception as e:
+        logger.error(f'Error in memory_rename_group: {e}')
+        return {'error': str(e)}
+
+
+@mcp.tool()
 async def delete_entity_edge(uuid: str) -> Union[SuccessResponse, ErrorResponse]:
     """Delete an entity edge from the Graphiti knowledge graph.
 
@@ -2131,11 +2285,14 @@ async def get_episodes(
             return {'message': f'No episodes found for group {effective_group_id}', 'episodes': []}
 
         # Use Pydantic's model_dump method for EpisodicNode serialization
-        formatted_episodes = [
-            # Use mode='json' to handle datetime serialization
-            episode.model_dump(mode='json')
-            for episode in episodes
-        ]
+        ep_uuids = [ep.uuid for ep in episodes if ep.uuid]
+        source_refs = await _fetch_source_refs(client, ep_uuids)
+        formatted_episodes = []
+        for episode in episodes:
+            d = episode.model_dump(mode='json')
+            if episode.uuid in source_refs:
+                d['source_ref'] = source_refs[episode.uuid]
+            formatted_episodes.append(d)
 
         # Return the Python list directly - MCP will handle serialization
         return formatted_episodes
