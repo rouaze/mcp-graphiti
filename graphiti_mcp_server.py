@@ -2736,6 +2736,40 @@ def _load_and_register_entity_module(file_path: Path) -> None:
 def _load_modules_recursive(base_dir: Path) -> None:
     """Recursively finds and loads Python entity modules from a base directory."""
     logger.info(f"Recursively loading entities from: {base_dir}")
+    # Register base_dir as a Python package in sys.modules so that cross-file
+    # imports like `from entities.common import X` resolve correctly when individual
+    # files are loaded via spec_from_file_location (which doesn't set up the package).
+    pkg_name = base_dir.name
+    parent_dir = str(base_dir.parent)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    # Bootstrap the package namespace and load all .py files as submodules first
+    if pkg_name not in sys.modules:
+        init_path = base_dir / '__init__.py'
+        if init_path.exists():
+            pkg_spec = importlib.util.spec_from_file_location(pkg_name, str(init_path),
+                submodule_search_locations=[str(base_dir)])
+            if pkg_spec and pkg_spec.loader:
+                pkg_module = importlib.util.module_from_spec(pkg_spec)
+                pkg_module.__path__ = [str(base_dir)]
+                pkg_module.__package__ = pkg_name
+                sys.modules[pkg_name] = pkg_module
+                pkg_spec.loader.exec_module(pkg_module)
+    # Pre-load all .py files as package submodules so cross-file imports resolve
+    for pre_path in base_dir.glob('*.py'):
+        if pre_path.name.startswith('__'):
+            continue
+        sub_name = f"{pkg_name}.{pre_path.stem}"
+        if sub_name not in sys.modules:
+            pre_spec = importlib.util.spec_from_file_location(sub_name, str(pre_path))
+            if pre_spec and pre_spec.loader:
+                pre_mod = importlib.util.module_from_spec(pre_spec)
+                pre_mod.__package__ = pkg_name
+                sys.modules[sub_name] = pre_mod
+                try:
+                    pre_spec.loader.exec_module(pre_mod)
+                except Exception as e:
+                    logger.debug(f"Pre-load {sub_name}: {e}")
     python_files_found = 0
     for file_path in base_dir.rglob('*.py'):
         if file_path.name.startswith('__'):
